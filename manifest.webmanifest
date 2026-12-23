@@ -1,15 +1,28 @@
 {
   "name": "Dex Binder",
   "short_name": "Dex Binder",
-  "description": "Pokédex binder challenge tracker.",
+  "description": "Pok\u00e9dex binder challenge tracker.",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
   "background_color": "#EDEFF2",
-  "theme_color": "#B32A28",
+  "theme_color": "#24408C",
   "icons": [
-    { "src": "icons/icon-192.png", "sizes": "192x192", "type": "image/png" },
-    { "src": "icons/icon-512.png", "sizes": "512x512", "type": "image/png" },
-    { "src": "icons/icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+    {
+      "src": "icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    },
+    {
+      "src": "icons/icon-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
   ]
 }

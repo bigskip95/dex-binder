@@ -3,6 +3,7 @@
 A tracker for the Pokédex binder challenge that runs as an app on your phone's home screen. The binder is the **base Pokédex: one card per Pokémon, #1 to #1025, in Dex order** (your Base Only list). Any card of a Pokémon counts for its slot.
 
 - **Difficulty:** every Pokémon you still need is rated by how many sets have a card of it, from Very hard (1 set) to Easy (10+ sets). It shows on the Dex list, on binder pockets and on each Pokémon's page, with "#3 hardest of the 392 you still need".
+- **Card pictures:** each Pokémon's page shows every English card of it, newest set first, with set name and number. Tap one to see it full size, with a TCGplayer link for that exact card. Pictures come from [TCGdex](https://tcgdex.dev), a free, open card database, and are fetched by your phone, not stored in this repo. Each Pokémon's list is cached on the device for 30 days.
 - **Where to find it:** each Pokémon's page lists the sets it appears in, newest first, grouped by era from Wizards of the Coast to Mega Evolution, plus any full-art and illustration cards.
 - **Dex:** search by name or number, filter by missing, have, upgrades, difficulty or generation, and sort by Dex order or hardest first. Tap the circle to mark a card. **Quick add** is for going through a pile: type the Dex number and tap.
 - **Binder:** each page laid out as 3 × 3 or 3 × 4 pockets, exactly as it goes in your binder. Missing pockets show their difficulty.
@@ -60,6 +61,7 @@ That rewrites `js/data.js` and also writes `js/import.json`. Delete that file, o
 ## Notes and limits
 
 - **Printing:** print at **100% / Actual size**, not "Fit to page", or the cards won't be 2.5 × 3.5 in. It's easiest from a computer. On iPhone, use **Share > Print** or save as a PDF.
+- **Card pictures need a connection** the first time you open a Pokémon. TCGdex includes promos and special sets, so you may see more cards than the set count in your difficulty sheet (which leaves promos out).
 - **Placeholders are text only:** no official artwork, so they're quick to print and easy on ink.
 - **Same person on two devices at the same moment:** the later save wins.
 - **Megas, forms and V cards** aren't binder slots any more. If you imported the earlier file, those entries stay in your account but aren't shown.

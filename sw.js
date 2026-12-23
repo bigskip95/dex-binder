@@ -1,9 +1,9 @@
 // Offline support. Bump VERSION when you change files so phones pick up the new copy.
-const VERSION = 'v2';
+const VERSION = 'v4';
 const CACHE = 'dex-binder-' + VERSION;
 const ASSETS = [
   './', './index.html', './css/app.css', './manifest.webmanifest',
-  './js/app.js', './js/data.js', './js/util.js', './js/config.js', './js/store-local.js', './js/backend.js',
+  './js/app.js', './js/data.js', './js/cards.js', './js/util.js', './js/config.js', './js/store-local.js', './js/backend.js',
   './js/vendor/firebase.js',
   './icons/icon-192.png', './icons/icon-512.png', './icons/apple-touch-icon.png'
 ];

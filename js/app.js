@@ -2,6 +2,7 @@ import { APP_NAME, FIREBASE_CONFIG, OWNER_EMAIL } from './config.js';
 import { DATA } from './data.js';
 import { today, esc, clone } from './util.js';
 import { localStore } from './store-local.js';
+import { cardsFor, thumb, large } from './cards.js';
 
 const $ = id => document.getElementById(id);
 const view = $('view');
@@ -253,7 +254,7 @@ function doPrint() {
 window.addEventListener('afterprint', () => { $('printArea').innerHTML = ''; });
 
 /* ---------- Detail, quick add and settings sheet ---------- */
-function openSheet(mode, id) { sheetMode = mode; sheetSlot = id || null; $('sheet').hidden = false; renderSheet(); $('sheetClose').focus(); }
+function openSheet(mode, id) { picAll = false; sheetMode = mode; sheetSlot = id || null; $('sheet').hidden = false; renderSheet(); $('sheetClose').focus(); }
 function closeSheet() { $('sheet').hidden = true; sheetMode = null; sheetSlot = null; if (!$('gate').innerHTML) $('acctBtn').focus(); }
 function renderSheet() {
   if (sheetMode === 'slot') renderSlot();
@@ -285,11 +286,37 @@ function renderSlot() {
     h += Object.keys(byEra).map(Number).sort((a, b) => b - a).map(e => `<p class="setlist"><span class="fine">${esc(DATA.eras[e])}</span><br>${byEra[e].slice().reverse().map(esc).join(' · ')}</p>`).join('');
     if (!s.allEras) h += `<p class="fine">Sword & Shield era onward (from your checklist notes). Older sets aren't listed for Pokémon you already have.</p>`;
   } else h += `<p class="fine">No set data.</p>`;
+  h += `<h3 style="margin-top:16px">Cards</h3><div id="cardPics" data-dex="${s.dex}"><p class="fine">Loading card pictures…</p></div>`;
   const art = DATA.art[s.dex];
   if (art) h += `<h3 style="margin-top:16px">Full art and illustration cards</h3><ul class="artlist">${art.map(a => `<li>${esc(a)}</li>`).join('')}</ul>`;
   h += `<h3 style="margin-top:16px">Shop for one</h3>${searchLinks(s)}`;
   h += `<div class="row sp" style="margin-top:18px"><button class="btn" data-act="step" data-d="-1"${idx <= 0 ? ' disabled' : ''}>‹ Previous</button><button class="btn" data-act="step" data-d="1"${idx >= ALL.length - 1 ? ' disabled' : ''}>Next ›</button></div>`;
   $('sheetBody').innerHTML = h;
+  loadPics(s);
+}
+
+/* ---------- Card pictures ---------- */
+const SET_POS = Object.fromEntries(DATA.sets.map(([n], i) => [norm(n), i]));
+let picCache = {}, picAll = false;
+async function loadPics(s) {
+  const box = () => { const el = $('cardPics'); return el && +el.dataset.dex === s.dex ? el : null; };
+  let list = picCache[s.dex];
+  if (!list) {
+    try { list = await cardsFor(s.dex, s.name, n => (n && SET_POS[norm(n)] !== undefined) ? SET_POS[norm(n)] : -1); picCache[s.dex] = list; }
+    catch (e) { const el = box(); if (el) el.innerHTML = `<p class="fine">Couldn't load card pictures${navigator.onLine ? '' : ' (you\'re offline)'}. <button class="link" data-act="retrypics" style="padding:0">Try again</button></p>`; return; }
+  }
+  const el = box(); if (!el) return;
+  if (!list.length) { el.innerHTML = `<p class="fine">No card pictures found for ${esc(s.name)}.</p>`; return; }
+  const shown = picAll ? list : list.slice(0, 12);
+  el.innerHTML = `<p class="fine" style="margin:0 0 8px">${list.length} card${list.length === 1 ? '' : 's'}, newest first. Tap one to see it bigger.</p><div class="pics">` +
+    shown.map((c, i) => `<button class="pic" data-act="zoom" data-i="${i}" aria-label="${esc(c.name)}, ${esc(c.setName)} ${esc(c.num)}">${c.img ? `<img src="${esc(thumb(c))}" alt="" loading="lazy" decoding="async">` : '<span class="noimg">No picture</span>'}<span class="cap"><b>${esc(c.setName)}</b> · ${esc(c.num)}</span></button>`).join('') +
+    `</div>` + (list.length > shown.length ? `<button class="btn more-btn" data-act="allpics">Show all ${list.length}</button>` : '');
+}
+function zoom(c) {
+  const lb = $('lightbox');
+  lb.innerHTML = `<div class="lbin"><img src="${esc(large(c))}" alt="${esc(c.name)}, ${esc(c.setName)} ${esc(c.num)}"><p><b>${esc(c.name)}</b><br>${esc(c.setName)} · #${esc(c.num)}</p>
+    <div class="links" style="justify-content:center"><a class="btn sm" href="https://www.tcgplayer.com/search/pokemon/product?q=${encodeURIComponent(c.name + ' ' + c.setName)}" target="_blank" rel="noopener">Find on TCGplayer</a><button class="btn sm" data-act="lbclose">Close</button></div></div>`;
+  lb.hidden = false; lb.querySelector('[data-act=lbclose]').focus();
 }
 let qaNum = '';
 function renderQuick() {
@@ -422,7 +449,12 @@ view.addEventListener('touchend', e => {
 $('acctBtn').addEventListener('click', () => openSheet('account'));
 $('sheetClose').addEventListener('click', () => { closeSheet(); render(); });
 $('sheet').addEventListener('click', e => { if (e.target === $('sheet')) { closeSheet(); render(); } });
-document.addEventListener('keydown', e => { if (e.key === 'Escape' && !$('sheet').hidden) { closeSheet(); render(); } });
+document.addEventListener('keydown', e => {
+  if (e.key !== 'Escape') return;
+  if (!$('lightbox').hidden) { $('lightbox').hidden = true; return; }
+  if (!$('sheet').hidden) { closeSheet(); render(); }
+});
+$('lightbox').addEventListener('click', e => { if (e.target === $('lightbox') || e.target.closest('[data-act=lbclose]')) { $('lightbox').hidden = true; $('lightbox').innerHTML = ''; } });
 let noteT = null;
 $('sheetBody').addEventListener('input', e => {
   const t = e.target;
@@ -444,10 +476,13 @@ $('sheetBody').addEventListener('click', async e => {
   }
   const a = e.target.closest('[data-act]'); if (!a) return;
   const act = a.dataset.act;
+  if (act === 'zoom') { const list = picCache[BY_ID[sheetSlot].dex]; if (list) zoom(list[+a.dataset.i]); return; }
+  if (act === 'allpics') { picAll = true; loadPics(BY_ID[sheetSlot]); return; }
+  if (act === 'retrypics') { delete picCache[BY_ID[sheetSlot].dex]; loadPics(BY_ID[sheetSlot]); return; }
   if (act === 'sw-own') { const s = BY_ID[sheetSlot]; setHave(s.id, !has(s)); renderSlot(); }
   else if (act === 'sw-up') { const c = { ...(C[sheetSlot] || {}) }; if (c.u) delete c.u; else c.u = 1; if (Object.keys(c).length) C[sheetSlot] = c; else delete C[sheetSlot]; save(); renderSlot(); }
   else if (act === 'goto') gotoSlot(sheetSlot);
-  else if (act === 'step') { const n = ALL[BY_ID[sheetSlot].order + (+a.dataset.d)]; if (n) { sheetSlot = n.id; $('sheet').querySelector('.panel').scrollTop = 0; renderSlot(); } }
+  else if (act === 'step') { const n = ALL[BY_ID[sheetSlot].order + (+a.dataset.d)]; if (n) { sheetSlot = n.id; picAll = false; $('sheet').querySelector('.panel').scrollTop = 0; renderSlot(); } }
   else if (act === 'qa') {
     const s = BY_ID[a.dataset.id], was = has(s);
     setHave(s.id, !was);

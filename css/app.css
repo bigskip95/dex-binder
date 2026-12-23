@@ -139,6 +139,19 @@ details.more summary { cursor: pointer; font-size: 13.5px; color: var(--link); m
 .setlist .fine { font-weight: 600; }
 .top3 li > span { min-width: 0; }
 
+/* Card pictures */
+.pics { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+.pic { border: 0; background: none; padding: 0; text-align: left; display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.pic img, .pic .noimg { width: 100%; aspect-ratio: 63 / 88; object-fit: cover; border-radius: 4.5%/3.2%; background: var(--soft); display: block; }
+.pic .noimg { display: flex; align-items: center; justify-content: center; font-size: 11px; color: var(--mute); border: 1px dashed var(--line); }
+.pic .cap { font-size: 11px; line-height: 1.25; color: var(--mute); overflow-wrap: anywhere; }
+.pic .cap b { color: var(--ink); font-weight: 600; }
+.lightbox { position: fixed; inset: 0; z-index: 30; background: rgba(0,0,0,.85); display: flex; align-items: center; justify-content: center; padding: calc(16px + env(safe-area-inset-top, 0px)) 16px calc(16px + env(safe-area-inset-bottom, 0px)); }
+.lightbox .lbin { max-width: 420px; width: 100%; text-align: center; color: #fff; }
+.lightbox img { width: 100%; max-height: 70vh; object-fit: contain; border-radius: 4.5%/3.2%; }
+.lightbox p { margin: 10px 0; }
+.lightbox .btn { color: var(--ink); }
+
 /* Detail sheet */
 .sheet { position: fixed; inset: 0; z-index: 20; background: rgba(0,0,0,.45); display: flex; align-items: flex-end; justify-content: center; }
 .sheet .panel { position: relative; background: var(--card); width: 100%; max-width: 720px; max-height: 90vh; overflow: auto; border-radius: 14px 14px 0 0; padding: 18px 16px calc(24px + env(safe-area-inset-bottom, 0px)); }
