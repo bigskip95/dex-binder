@@ -1,0 +1,49 @@
+rules_version = '2';
+
+// Security rules for the Workout Tracker and Dex Binder (same Firebase project).
+// BEFORE DEPLOYING: replace you@example.com below with the family admin's email, lowercase.
+// It must match OWNER_EMAIL in js/config.js.
+//
+// Who can do what:
+//   - Nobody can read or write anything without signing in AND verifying their email.
+//   - The admin, plus emails on config/family, are "members".
+//   - A member can read and write only their own users/{their uid}/... data.
+//   - Only the admin can change the family list.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function verified() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+    function myEmail() {
+      return request.auth.token.email.lower();
+    }
+    function isOwner() {
+      return verified() && myEmail() == 'stevenskipper01@gmail.com';
+    }
+    function isMember() {
+      return isOwner() || (
+        verified()
+        && exists(/databases/$(database)/documents/config/family)
+        && myEmail() in get(/databases/$(database)/documents/config/family).data.emails
+      );
+    }
+
+    match /config/family {
+      allow read: if isMember();
+      allow write: if isOwner()
+        && request.resource.data.keys().hasOnly(['emails', 'updatedAt'])
+        && request.resource.data.emails is list
+        && request.resource.data.emails.size() <= 50
+        && request.resource.data.updatedAt == request.time;
+    }
+
+    // users/{uid} and everything under it: workouts (meta/main, sessions/*) and the binder (binder/state).
+    match /users/{uid}/{document=**} {
+      allow read, write: if isMember() && request.auth.uid == uid;
+    }
+
+    // Everything else is closed by default.
+  }
+}

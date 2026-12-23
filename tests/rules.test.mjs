@@ -1,0 +1,44 @@
+import { initializeTestEnvironment, assertSucceeds, assertFails } from '@firebase/rules-unit-testing';
+import { readFileSync } from 'fs';
+// Tests the real firestore.rules with the admin email swapped for a test address.
+import { doc, getDoc, setDoc, serverTimestamp } from 'firebase/firestore';
+const env = await initializeTestEnvironment({ projectId: 'demo-comeback', firestore: { rules: readFileSync(new URL('../firestore.rules', import.meta.url), 'utf8').replace(/myEmail\(\) == '[^']*'/, "myEmail() == 'owner@test.com'"), host: '127.0.0.1', port: 8080 } });
+const ctx = (uid, email, verified=true) => env.authenticatedContext(uid, { email, email_verified: verified }).firestore();
+const owner = ctx('own', 'owner@test.com'), ownerUnv = ctx('own', 'owner@test.com', false);
+const amy = ctx('amy', 'amy@test.com'), amyCaps = ctx('amy', 'Amy@Test.com'), amyUnv = ctx('amy','amy@test.com',false);
+const ben = ctx('ben', 'ben@test.com'), eve = ctx('eve', 'eve@test.com');
+const anon = env.unauthenticatedContext().firestore();
+let pass=0, fail=0;
+async function t(name, p){ try{ await p; pass++; console.log('ok  ', name); } catch(e){ fail++; console.log('FAIL', name, '-', e.message.split('\n')[0]); } }
+const meta = (db, uid) => doc(db, 'users', uid, 'meta', 'main');
+const sess = (db, uid) => doc(db, 'users', uid, 'sessions', '2026-12-13_chest');
+const fam = db => doc(db, 'config', 'family');
+
+await t('signed-out user cannot read anything', assertFails(getDoc(meta(anon,'own'))));
+await t('owner with UNverified email is blocked', assertFails(setDoc(meta(ownerUnv,'own'), {v:3})));
+await t('verified owner writes own meta', assertSucceeds(setDoc(meta(owner,'own'), {v:3, bw:[]})));
+await t('verified owner writes own session', assertSucceeds(setDoc(sess(owner,'own'), {k:'x'})));
+await t('owner cannot read another user', assertFails(getDoc(meta(owner,'amy'))));
+await t('outsider (not on list) cannot write own data', assertFails(setDoc(meta(eve,'eve'), {v:3})));
+await t('outsider cannot read family list', assertFails(getDoc(fam(eve))));
+await t('owner sets family list', assertSucceeds(setDoc(fam(owner), {emails:['amy@test.com','ben@test.com'], updatedAt: serverTimestamp()})));
+await t('owner cannot add extra fields to family doc', assertFails(setDoc(fam(owner), {emails:['amy@test.com'], updatedAt: serverTimestamp(), admin:true})));
+await t('owner cannot set a fake updatedAt', assertFails(setDoc(fam(owner), {emails:['amy@test.com'], updatedAt: new Date(0)})));
+await t('member writes own data', assertSucceeds(setDoc(meta(amy,'amy'), {v:3})));
+await t('member email matched case-insensitively', assertSucceeds(getDoc(meta(amyCaps,'amy'))));
+await t('member with unverified email blocked', assertFails(getDoc(meta(amyUnv,'amy'))));
+await t('member reads family list', assertSucceeds(getDoc(fam(amy))));
+await t('member cannot edit family list', assertFails(setDoc(fam(amy), {emails:['amy@test.com','eve@test.com'], updatedAt: serverTimestamp()})));
+await t('member cannot read another member', assertFails(getDoc(meta(ben,'amy'))));
+await t('member cannot write another member', assertFails(setDoc(sess(ben,'amy'), {k:'hack'})));
+await t('member cannot write the owner', assertFails(setDoc(meta(amy,'own'), {v:0})));
+await t('random top-level collection closed', assertFails(setDoc(doc(owner,'other','x'), {a:1})));
+const binder = (db, uid) => doc(db, 'users', uid, 'binder', 'state');
+await t('member saves own binder', assertSucceeds(setDoc(binder(amy,'amy'), {v:1, cards:{'25-pikachu':{o:1}}})));
+await t('member cannot read another binder', assertFails(getDoc(binder(ben,'amy'))));
+await t('outsider cannot save a binder', assertFails(setDoc(binder(eve,'eve'), {v:1})));
+await t('owner removes ben', assertSucceeds(setDoc(fam(owner), {emails:['amy@test.com'], updatedAt: serverTimestamp()})));
+await t('removed member loses access', assertFails(getDoc(meta(ben,'ben'))));
+console.log(`\n${pass} passed, ${fail} failed`);
+await env.cleanup();
+process.exit(fail ? 1 : 0);

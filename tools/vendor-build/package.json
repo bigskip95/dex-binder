@@ -1,0 +1,3 @@
+{ "name": "comeback-log-vendor-build", "private": true, "type": "module",
+  "scripts": { "build": "esbuild entry.js --bundle --format=esm --minify --platform=browser --target=es2020 --legal-comments=none --outfile=../../js/vendor/firebase.js" },
+  "devDependencies": { "firebase": "13.4.0", "esbuild": "0.28.2" } }
