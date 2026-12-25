@@ -1,15 +1,26 @@
-// Card pictures from TCGdex (https://tcgdex.dev): free, open source, no API key. Runs in the browser.
-// Lookup by Pokédex number first; if that returns nothing, by name. Every result is checked against the
-// Pokémon's name so a loose match (e.g. "Mew" vs "Mewtwo") never slips in.
-// Results are cached on the device for 30 days.
+// Card pictures and live prices from TCGdex (https://tcgdex.dev): free, open source, no API key. Runs in the browser.
+// Pictures: lookup by Pokédex number first; if that returns nothing, by name. Every result is checked with the
+// name matcher so a loose match (e.g. "Mew" vs "Mewtwo") never slips in. Cached on the device for 30 days.
+// Prices: TCGplayer market price (based on recent sales) and Cardmarket averages, from each card's full record.
+// TCGdex refreshes TCGplayer prices about hourly; we keep a card's prices for 12 hours.
+
+import { baseName } from './names.js';
 
 const API = 'https://api.tcgdex.net/v2/en';
-const DAY = 86400000, TTL = 30 * DAY;
+const DAY = 86400000, TTL = 30 * DAY, PRICE_TTL = 12 * 3600000;
+const P_CARDS = 'dex-binder:tcg-cards:v1:', P_DETAIL = 'dex-binder:tcg-card:v1:', K_SETS = 'dex-binder:tcg-sets:v1';
 
-function cacheGet(k) {
-  try { const r = localStorage.getItem(k); if (!r) return null; const o = JSON.parse(r); return Date.now() - o.t < TTL ? o.v : null; } catch (e) { return null; }
+function cacheGet(k, ttl, stale) {
+  try { const r = localStorage.getItem(k); if (!r) return null; const o = JSON.parse(r); return (stale || Date.now() - o.t < (ttl || TTL)) ? o.v : null; } catch (e) { return null; }
 }
-function cacheSet(k, v) { try { localStorage.setItem(k, JSON.stringify({ t: Date.now(), v })); } catch (e) { /* storage full or blocked */ } }
+function cacheSet(k, v) {
+  const body = JSON.stringify({ t: Date.now(), v });
+  try { localStorage.setItem(k, body); }
+  catch (e) {
+    // Storage full: drop cached card records (they come back from the network) and try once more.
+    try { Object.keys(localStorage).filter(x => x.startsWith(P_DETAIL) || x.startsWith(P_CARDS)).forEach(x => localStorage.removeItem(x)); localStorage.setItem(k, body); } catch (x) { /* give up quietly */ }
+  }
+}
 
 async function getJSON(url) {
   const ctl = new AbortController(); const tm = setTimeout(() => ctl.abort(), 12000);
@@ -20,37 +31,27 @@ async function getJSON(url) {
   } finally { clearTimeout(tm); }
 }
 
-// Loose, symbol-free form of a name for matching: "Farfetch'd" -> "farfetchd", "Ho-Oh" -> "ho oh", "Nidoran ♀" -> "nidoran♀".
-export function matchKey(s) {
-  return String(s).toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[’'.]/g, '').replace(/\s*([♀♂])/g, '$1')
-    .replace(/[:\-&/,()]/g, ' ').replace(/\s+/g, ' ').trim();
-}
-const baseName = name => name.replace(/\s*\(.*?\)\s*/g, ' ').trim();   // "Zygarde (50% Forme)" -> "Zygarde"
-function isOf(cardName, pokemon) {
-  const c = ' ' + matchKey(cardName) + ' ', p = ' ' + matchKey(baseName(pokemon)) + ' ';
-  return c.includes(p);
-}
-
 let setsPromise = null;
 function sets() {
   if (!setsPromise) {
-    const hit = cacheGet('dex-binder:tcg-sets:v1');
+    const hit = cacheGet(K_SETS);
     setsPromise = hit ? Promise.resolve(hit) : getJSON(API + '/sets').then(list => {
       const m = {}; (list || []).forEach((s, i) => { m[s.id] = { n: s.name, i }; });
-      cacheSet('dex-binder:tcg-sets:v1', m); return m;
+      cacheSet(K_SETS, m); return m;
     }).catch(e => { setsPromise = null; throw e; });
   }
   return setsPromise;
 }
 
-// [{ id, num, name, img, setId, setName, order }] newest first. setOrder(name) gives a release position when known.
-export async function cardsFor(dex, pokemon, setOrder) {
-  const key = 'dex-binder:tcg-cards:v1:' + dex;
+// [{ id, num, name, img, setId, setName, order }] newest first.
+// isOf(cardName) says whether a card features this Pokémon; setOrder(name) gives a release position when known.
+export async function cardsFor(dex, pokemon, setOrder, isOf) {
+  const key = P_CARDS + dex;
   let list = cacheGet(key);
   if (!list) {
     let raw = [];
     for (const url of [`${API}/cards?dexId=eq:${dex}`, `${API}/cards?dexId=${dex}`, `${API}/cards?name=${encodeURIComponent(baseName(pokemon))}`]) {
-      try { const r = await getJSON(url); raw = (Array.isArray(r) ? r : []).filter(c => c && c.name && isOf(c.name, pokemon)); }
+      try { const r = await getJSON(url); raw = (Array.isArray(r) ? r : []).filter(c => c && c.name && isOf(c.name)); }
       catch (e) { if (url.includes('name=')) throw e; raw = []; }
       if (raw.length) break;
     }
@@ -69,3 +70,98 @@ export async function cardsFor(dex, pokemon, setOrder) {
 }
 export const thumb = c => c.img ? c.img + '/low.webp' : '';
 export const large = c => c.img ? c.img + '/high.webp' : '';
+
+/* ---------- Prices ---------- */
+const n2 = v => (typeof v === 'number' && isFinite(v) && v > 0) ? Math.round(v * 100) / 100 : null;
+function slim(c) {
+  const tp = {}, t = c.pricing && c.pricing.tcgplayer, m = c.pricing && c.pricing.cardmarket;
+  if (t) for (const k in t) {
+    const v = t[k];
+    if (v && typeof v === 'object') tp[k] = { m: n2(v.marketPrice), l: n2(v.lowPrice), mid: n2(v.midPrice), h: n2(v.highPrice), pid: v.productId || null };
+  }
+  const cm = m ? { u: m.unit || 'EUR', tr: n2(m.trend), a1: n2(m.avg1), a7: n2(m.avg7), a30: n2(m.avg30), htr: n2(m['trend-holo']), ha7: n2(m['avg7-holo']), ha30: n2(m['avg30-holo']), at: m.updated || null } : null;
+  return {
+    id: c.id, name: c.name, num: String(c.localId || ''), img: c.image || '', setName: (c.set && c.set.name) || '',
+    official: (c.set && c.set.cardCount && c.set.cardCount.official) || null, rarity: c.rarity || '',
+    tp, tpAt: (t && t.updated) || null, cm, at: Date.now()
+  };
+}
+const inflight = {};
+// Full record with prices. Fresh copy if under 12 hours old; otherwise the network; if that fails, the old copy (marked stale).
+export async function cardDetail(id, force) {
+  const k = P_DETAIL + id;
+  if (!force) { const hit = cacheGet(k, PRICE_TTL); if (hit) return hit; }
+  if (inflight[id]) return inflight[id];
+  inflight[id] = getJSON(`${API}/cards/${encodeURIComponent(id)}`).then(c => { const s = slim(c); cacheSet(k, s); return s; })
+    .catch(e => { const old = cacheGet(k, 0, true); if (old) return { ...old, stale: true }; throw e; })
+    .finally(() => { delete inflight[id]; });
+  return inflight[id];
+}
+export function cachedDetail(id) { return cacheGet(P_DETAIL + id, 0, true); }
+
+// Run fn over items, n at a time, so we never flood the API.
+export async function pool(items, n, fn) {
+  let i = 0;
+  const run = async () => { while (i < items.length) { const it = items[i++]; try { await fn(it); } catch (e) { /* one failure doesn't stop the rest */ } } };
+  await Promise.all(Array.from({ length: Math.min(n, items.length) }, run));
+}
+
+const VLABEL = { normal: 'Normal', holofoil: 'Holo', 'reverse-holofoil': 'Reverse holo', '1st-edition': '1st Edition', '1st-edition-holofoil': '1st Ed. holo', '1st-edition-normal': '1st Edition', unlimited: 'Unlimited', 'unlimited-holofoil': 'Unlimited holo' };
+export const vLabel = k => VLABEL[k] || String(k).replace(/-/g, ' ').replace(/^./, c => c.toUpperCase());
+export const variants = d => Object.keys((d && d.tp) || {}).filter(k => d.tp[k].m || d.tp[k].l);
+// Raw (ungraded, near mint) price in USD: TCGplayer market price, or the low listing if there's no market price yet.
+// For a version you picked, that version; otherwise the cheapest version.
+export function rawPrice(d, v) {
+  if (!d || !d.tp) return null;
+  const one = x => x ? (x.m || x.l || null) : null;
+  if (v && d.tp[v]) return one(d.tp[v]);
+  const all = Object.values(d.tp).map(one).filter(Boolean);
+  return all.length ? Math.min(...all) : null;
+}
+export function defaultVariant(d) {
+  const vs = variants(d);
+  return vs.includes('normal') ? 'normal' : vs.includes('holofoil') ? 'holofoil' : vs[0] || '';
+}
+export function tcgplayerId(d, v) {
+  if (!d || !d.tp) return null;
+  if (v && d.tp[v] && d.tp[v].pid) return d.tp[v].pid;
+  const f = Object.values(d.tp).find(x => x.pid); return f ? f.pid : null;
+}
+
+/* ---------- Shop links (raw / ungraded) ---------- */
+const numOf = (c, d) => {
+  const n = String((d && d.num) || c.num || '');
+  const off = d && d.official;
+  return /^\d+$/.test(n) && off ? n.padStart(String(off).length, '0') + '/' + off : n;
+};
+export function priceChartingUrl(c, d) {
+  const n = String((d && d.num) || c.num || '').replace(/^0+(?=\d)/, '');
+  return 'https://www.pricecharting.com/search-products?type=prices&q=' + encodeURIComponent(`${c.name} ${(d && d.setName) || c.setName} ${n}`.trim());
+}
+export function ebaySoldUrl(c, d) {
+  const q = `${c.name} ${numOf(c, d)} -psa -bgs -cgc -sgc -graded`;
+  return 'https://www.ebay.com/sch/i.html?_nkw=' + encodeURIComponent(q) + '&LH_Sold=1&LH_Complete=1&_sop=13';
+}
+export function tcgplayerUrl(c, d, v) {
+  const pid = tcgplayerId(d, v);
+  return pid ? 'https://www.tcgplayer.com/product/' + pid : 'https://www.tcgplayer.com/search/pokemon/product?q=' + encodeURIComponent(`${c.name} ${(d && d.setName) || c.setName}`);
+}
+
+/* ---------- Nightly price file (built by the "Update prices" GitHub Action) ---------- */
+let marketP = null;
+export function market() {
+  if (!marketP) {
+    const d = new Date(), stamp = d.getFullYear() + '' + (d.getMonth() + 1) + d.getDate();
+    // { dex, sets, updated } when there's a price file; { missing: true } before the first Action run; null if it couldn't be reached.
+    marketP = fetch('./data/prices.json?d=' + stamp).then(r => { if (r.status === 404) return { missing: true }; if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+      .then(j => (j && (j.missing || (j.dex && j.sets))) ? j : null)
+      .then(j => { if (!j) marketP = null; return j; })
+      .catch(() => { marketP = null; return null; });
+  }
+  return marketP;
+}
+// Cheapest options for a Pokémon: [{ p, name, set, num, pid, sub }], plus how many printings were priced.
+export function marketFor(m, dex) {
+  const e = m && m.dex && m.dex[dex]; if (!e) return null;
+  return { count: e[0], opts: e.slice(1).map(o => ({ p: o[0], name: o[1], set: m.sets[o[2]] || '', num: o[3], pid: o[4], sub: o[5] || '' })) };
+}

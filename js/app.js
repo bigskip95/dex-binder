@@ -1,8 +1,10 @@
 import { APP_NAME, FIREBASE_CONFIG, OWNER_EMAIL } from './config.js';
 import { DATA } from './data.js';
-import { today, esc, clone } from './util.js';
+import { today, esc, clone, fmtD } from './util.js';
 import { localStore } from './store-local.js';
-import { cardsFor, thumb, large } from './cards.js';
+import { cardsFor, thumb, large, cardDetail, cachedDetail, pool, rawPrice, variants, vLabel, defaultVariant, tcgplayerId,
+  priceChartingUrl, ebaySoldUrl, tcgplayerUrl, market, marketFor } from './cards.js';
+import { makeMatcher } from './names.js';
 
 const $ = id => document.getElementById(id);
 const view = $('view');
@@ -28,14 +30,26 @@ function norm(s) { return String(s).toLowerCase().normalize('NFD').replace(/[\u0
 const pad4 = n => '#' + String(n).padStart(4, '0');
 const tcolor = s => TYPE_COLOR[s.types[0]] || '#7E8A9A';
 const setName = i => DATA.sets[i][0];
+const MATCH = makeMatcher(DATA.slots.map(([, dex, name]) => [dex, name]));
+const money = v => v == null ? '—' : '$' + (v >= 1000 ? Math.round(v).toLocaleString() : v >= 100 ? v.toFixed(0) : v.toFixed(2));
+const eur = v => v == null ? '—' : '€' + v.toFixed(2);
+function ago(t) {
+  if (!t) return '';
+  const d = typeof t === 'number' ? t : Date.parse(t); if (!d) return '';
+  const m = Math.round((Date.now() - d) / 60000);
+  return m < 2 ? 'just now' : m < 60 ? m + ' min ago' : m < 1440 ? Math.round(m / 60) + ' hr ago' : Math.round(m / 1440) + ' days ago';
+}
 const tierBadge = (s, long) => s.tier ? `<span class="diff" style="--dc:${TIER[s.tier].c}">${long ? TIER[s.tier].l + ' · ' : ''}${TIER[s.tier].s}</span>` : '';
 
 /* ---------- State ---------- */
-// C: { slotId: { o: 1 have, u: 1 want an upgrade, n: note } }   P: settings
-let C, P, tab, filt, binderPage, needMode, printOpt, sheetMode, sheetSlot, store, dirty, saveT, be, me, lastSt;
+// C: { slotId: { o: 1 have, u: 1 want an upgrade, n: note, k: my card (TCGdex id), ki: its picture, ks: set, kn: number,
+//       kv: version (normal, reverse-holofoil…), kx: its last raw price in USD, kt: when that price was checked } }
+// W: watchlist { cardId: { d: dex, nm, s: set, n: number, i: picture, v: version, p0: price when starred, t0: date, p: latest, t: checked } }
+// P: settings
+let C, W, P, M = null, tab, filt, binderPage, needMode, printOpt, sheetMode, sheetSlot, store, dirty, saveT, be, me, lastSt;
 function defaults() { return { per: 12 }; }
 function resetState() {
-  C = {}; P = defaults(); tab = 'dex'; filt = { q: '', show: 'all', tier: 0, gen: 0, sort: 'dex', limit: 150 };
+  C = {}; W = {}; P = defaults(); tab = 'dex'; filt = { q: '', show: 'all', tier: 0, gen: 0, sort: 'dex', limit: 150 };
   binderPage = 1; needMode = 'hard'; printOpt = { what: 'missing', from: '', to: '' };
   sheetMode = null; sheetSlot = null; store = null; dirty = false; clearTimeout(saveT); me = null; lastSt = { pending: 0, err: null };
 }
@@ -68,11 +82,12 @@ function save() { dirty = true; setStatus('Saving…'); clearTimeout(saveT); sav
 function flush() {
   if (!store || !dirty) return;
   dirty = false;
-  store.put(clone({ v: 2, cards: C, settings: P }));
+  store.put(clone({ v: 3, cards: C, settings: P, watch: W }));
 }
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') { clearTimeout(saveT); flush(); } });
 function applyLoaded(d) {
-  C = {}; P = defaults();
+  C = {}; W = {}; P = defaults();
+  if (d && d.watch && typeof d.watch === 'object') for (const id in d.watch) W[id] = { ...d.watch[id] };
   // Slots that aren't in the binder any more (Megas, forms, V cards from the earlier layout) are kept as-is but not shown.
   if (d && d.cards && typeof d.cards === 'object') for (const id in d.cards) C[id] = { ...d.cards[id] };
   if (d && d.settings && d.settings.per === 9) P.per = 9;
@@ -118,7 +133,8 @@ function filtered() {
 }
 function slotRow(s) {
   const c = C[s.id] || {}, miss = !has(s);
-  const extra = [miss && s.tier ? tierBadge(s) : '', c.u ? '<span class="flag">Upgrade wanted</span>' : '', c.n ? esc(c.n) : ''].filter(Boolean).join(' · ');
+  const mine = !miss && c.k ? `${esc(c.ks || '')} ${esc(c.kn || '')}${c.kx ? ' · ' + money(c.kx) : ''}` : '';
+  const extra = [miss && s.tier ? tierBadge(s) : '', mine, c.u ? '<span class="flag">Upgrade wanted</span>' : '', c.n ? esc(c.n) : ''].filter(Boolean).join(' · ');
   return `<li class="slot${has(s) ? ' have' : ''}" data-id="${s.id}"><button class="own" data-act="own" aria-label="${has(s) ? 'Mark ' + esc(s.name) + ' as missing' : 'Mark ' + esc(s.name) + ' as owned'}" aria-pressed="${has(s)}"><i>✓</i></button>
     <button class="main" data-act="open"><span class="nm"><span class="num">${pad4(s.dex)}</span> ${esc(s.name)}</span>${extra ? `<span class="sub">${extra}</span>` : ''}</button>
     <span class="pos">${posText(s)}</span></li>`;
@@ -159,10 +175,10 @@ function renderBinder() {
   for (let i = 0; i < P.per; i++) {
     const s = slice[i];
     if (!s) { h += `<div class="pocket empty"></div>`; continue; }
-    const tier = !has(s) && s.tier ? TIER[s.tier] : null;
-    h += `<button class="pocket${has(s) ? ' have' : ''}" style="--tc:${tcolor(s)}${tier ? ';--dc:' + tier.c : ''}" data-act="open" data-id="${s.id}" aria-label="${esc(s.name)}, ${has(s) ? 'owned' : 'missing' + (tier ? ', ' + tier.l.toLowerCase() : '')}"><span class="pn">${pad4(s.dex)}</span><span class="pk">${esc(s.name)}</span>${tier ? `<span class="pd">${tier.s}</span>` : '<span class="pt">&nbsp;</span>'}</button>`;
+    const tier = !has(s) && s.tier ? TIER[s.tier] : null, c = C[s.id] || {}, art = has(s) && c.ki;
+    h += `<button class="pocket${has(s) ? ' have' : ''}${art ? ' art' : ''}" style="--tc:${tcolor(s)}${tier ? ';--dc:' + tier.c : ''}" data-act="open" data-id="${s.id}" aria-label="${esc(s.name)}, ${has(s) ? 'owned' + (c.k ? ', ' + esc(c.ks || '') + ' ' + esc(c.kn || '') : '') : 'missing' + (tier ? ', ' + tier.l.toLowerCase() : '')}">${art ? `<img class="pimg" src="${esc(c.ki)}/low.webp" alt="" loading="lazy" decoding="async" crossorigin="anonymous">` : ''}<span class="pn">${pad4(s.dex)}</span><span class="pk">${esc(s.name)}</span>${tier ? `<span class="pd">${tier.s}</span>` : '<span class="pt">&nbsp;</span>'}</button>`;
   }
-  h += `</div><p class="fine center" style="margin-top:8px">Missing pockets show how many sets that Pokémon is in. Swipe or use the arrows to turn pages.</p>`;
+  h += `</div><p class="fine center" style="margin-top:8px">Missing pockets show how many sets that Pokémon is in. Cards you've picked show their picture. Swipe or use the arrows to turn pages.</p>`;
   view.innerHTML = h;
 }
 function gotoSlot(id) {
@@ -179,8 +195,8 @@ function newestSets(s, n) {
 function renderNeed() {
   const miss = ALL.filter(s => !has(s));
   const ups = ALL.filter(s => C[s.id] && C[s.id].u);
-  let h = `<div class="card"><div class="row sp"><div><h2>${miss.length} Pokémon to find</h2><p class="fine" style="margin:2px 0 0">${ups.length ? ups.length + ' marked for upgrade. ' : ''}Difficulty = how many sets have a card of it (promos and non-pack sets not counted).</p></div><button class="btn sm" data-act="copyneed">Copy list</button></div><div class="msg ok" id="needMsg"></div></div>`;
-  h += `<div class="chips" role="group" aria-label="View" style="margin-bottom:10px">${[['hard', 'Hardest first'], ['sets', 'By set'], ['number', 'By number']].map(([v, l]) => `<button class="chip" data-need="${v}" aria-pressed="${needMode === v}">${l}</button>`).join('')}</div>`;
+  let h = costCard(miss) + `<div class="card"><div class="row sp"><div><h2>${miss.length} Pokémon to find</h2><p class="fine" style="margin:2px 0 0">${ups.length ? ups.length + ' marked for upgrade. ' : ''}Difficulty = how many sets have a card of it (promos and non-pack sets not counted).</p></div><button class="btn sm" data-act="copyneed">Copy list</button></div><div class="msg ok" id="needMsg"></div></div>`;
+  h += `<div class="chips" role="group" aria-label="View" style="margin-bottom:10px">${[['hard', 'Hardest first'], ['show', 'Card show'], ['sets', 'By set'], ['number', 'By number']].map(([v, l]) => `<button class="chip" data-need="${v}" aria-pressed="${needMode === v}">${l}</button>`).join('')}</div>`;
   const link = s => `<span class="nw"><button data-act="open" data-id="${s.id}">${esc(s.name)}</button></span>`;
   const links = list => list.map((s, i) => link(s).replace(/<\/span>$/, (i < list.length - 1 ? ',' : '') + '</span>')).join(' ');
   if (needMode === 'hard') {
@@ -194,6 +210,8 @@ function renderNeed() {
       });
       h += `</ul></details>`;
     });
+  } else if (needMode === 'show') {
+    h += showList(miss);
   } else if (needMode === 'sets') {
     const bySet = DATA.sets.map(([n, e], i) => ({ n, e, i, list: miss.filter(s => s.sets.includes(i)) }));
     const hardest = bySet.map(x => ({ ...x, hard: x.list.filter(s => s.tier && s.tier <= 2) })).filter(x => x.hard.length).sort((a, b) => b.hard.length - a.hard.length || b.list.length - a.list.length).slice(0, 6);
@@ -214,7 +232,132 @@ function renderNeed() {
 }
 function needText() {
   const miss = ALL.filter(s => !has(s)).sort((a, b) => (a.tier || 9) - (b.tier || 9) || a.rank - b.rank);
-  return 'Pokémon cards I still need (' + miss.length + '), hardest first:\n' + miss.map(s => `${pad4(s.dex)} ${s.name}${s.tier ? ' – ' + TIER[s.tier].s : ''}`).join('\n');
+  return 'Pokémon cards I still need (' + miss.length + '), hardest first:\n' + miss.map(s => { const m = M && marketFor(M, s.dex); return `${pad4(s.dex)} ${s.name}${s.tier ? ' – ' + TIER[s.tier].s : ''}${m && m.opts.length ? ' – from ' + money(m.opts[0].p) : ''}`; }).join('\n');
+}
+
+/* ---------- Prices: cost to complete and card show mode ---------- */
+// M: the nightly price file (cheapest raw TCGplayer copies per Pokémon). undefined while loading, null if there isn't one yet.
+function loadMarket() { market().then(m => { M = m; if (tab === 'need' || tab === 'value') render(); else if (sheetMode === 'slot') paintMarketLine(); }); }
+function marketNote() {
+  if (M === undefined) return `<p class="fine">Loading prices…</p>`;
+  if (!M) return `<p class="fine">Couldn't load prices${navigator.onLine ? '' : ' (you\'re offline)'}. <button class="link" data-act="retrymkt" style="padding:0">Try again</button></p>`;
+  if (M.missing) return `<p class="fine">Prices aren't set up yet. In GitHub, open the <b>Actions</b> tab and run <b>Update prices</b> once (see the README). Card pictures still show live prices.</p>`;
+  return '';
+}
+function costCard(miss) {
+  const note = marketNote();
+  if (note) return `<div class="card">${note}</div>`;
+  let total = 0, n = 0, none = 0;
+  const byT = {};
+  miss.forEach(s => {
+    const m = marketFor(M, s.dex);
+    if (!m || !m.opts.length) { none++; return; }
+    const p = m.opts[0].p; total += p; n++;
+    const t = s.tier || 0; byT[t] = byT[t] || { n: 0, p: 0 }; byT[t].n++; byT[t].p += p;
+  });
+  return `<div class="card cost"><span class="fine">Cost to complete</span><b class="bignum">${money(total)}</b>
+    <p class="fine" style="margin:2px 0 8px">Cheapest raw copy of each of the ${n} you still need, at TCGplayer market price (recent sales, near mint, before shipping). Updated ${esc(ago(M.updated))}.${none ? ` ${none} with no recent sales aren't counted.` : ''}</p>
+    <div class="costgrid">${[1, 2, 3, 4, 5, 6, 0].filter(t => byT[t]).map(t => `<span class="dot" style="background:${TIER[t] ? TIER[t].c : 'var(--mute)'}"></span><span>${TIER[t] ? TIER[t].l : 'Not rated'} <span class="fine">(${byT[t].n})</span></span><b class="num">${money(byT[t].p)}</b>`).join('')}</div></div>`;
+}
+function showList(miss) {
+  const note = marketNote();
+  if (note) return `<div class="card">${note}</div>`;
+  const list = miss.slice().sort((a, b) => (a.tier || 9) - (b.tier || 9) || a.rank - b.rank);
+  let h = `<div class="card"><p class="fine" style="margin:0 0 8px">For a card show or a shop. Each row is the cheapest raw copy (TCGplayer market price, near mint), so you know a fair price at a glance. Works offline once it has loaded.</p>
+    <input type="search" id="showQ" placeholder="Find a Pokémon: name or number" autocomplete="off" aria-label="Find a Pokémon" style="width:100%"></div><ul class="list" id="showList">`;
+  list.forEach(s => {
+    const m = marketFor(M, s.dex), o = m && m.opts[0];
+    const more = m ? m.opts.slice(1).map(x => `${money(x.p)} ${esc(x.set)} ${esc(x.num)}`).join(' · ') : '';
+    h += `<li class="srow" data-id="${s.id}" data-k="${esc(s.key)} ${s.dex}"><button class="main" data-act="open"><span class="nm"><span class="num">${pad4(s.dex)}</span> ${esc(s.name)} ${s.tier ? tierBadge(s) : ''}</span>
+      <span class="sub">${o ? `<b>${esc(o.name)}</b> · ${esc(o.set)} ${esc(o.num)}` : 'No recent sales'}</span>${more ? `<span class="sub fine">Also ${more}${m.count > 3 ? ` · ${m.count} printings in all` : ''}</span>` : ''}</button>
+      <span class="spr">${o ? money(o.p) : '—'}</span></li>`;
+  });
+  return h + `</ul><p class="empty center" id="showNone" hidden>No match.</p>`;
+}
+
+/* ---------- Value tab: binder value, cards to pick, upgrade targets, watchlist ---------- */
+let valLimit = 30, valBusy = false;
+const STALE = 24 * 3600000;
+function valueStats() {
+  const owned = ALL.filter(has), picked = owned.filter(s => C[s.id].k);
+  const priced = picked.filter(s => C[s.id].kx != null);
+  const total = priced.reduce((t, s) => t + C[s.id].kx, 0);
+  const stale = picked.filter(s => !C[s.id].kt || Date.now() - C[s.id].kt > STALE);
+  return { owned, picked, priced, total, stale };
+}
+function thumbRow(s, right, sub) {
+  const c = C[s.id] || {};
+  return `<li class="vrow" data-id="${s.id}"><button class="main" data-act="open">${c.ki ? `<img src="${esc(c.ki)}/low.webp" alt="" loading="lazy" crossorigin="anonymous">` : `<span class="noimg" style="--tc:${tcolor(s)}">${pad4(s.dex)}</span>`}<span class="tx"><span class="nm">${esc(s.name)}</span><span class="sub">${sub}</span></span></button><span class="spr">${right}</span></li>`;
+}
+function renderValue() {
+  const v = valueStats();
+  let h = `<div class="card cost"><span class="fine">Binder value</span><b class="bignum">${money(v.total)}</b>
+    <p class="fine" style="margin:2px 0 8px">Raw TCGplayer market price of the ${v.priced.length} card${v.priced.length === 1 ? '' : 's'} you've picked (${v.picked.length} of ${v.owned.length} owned).${v.picked.length ? ' Prices checked within a day: ' + (v.picked.length - v.stale.length) + ' of ' + v.picked.length + '.' : ''}</p>
+    <div class="bar"><i style="width:${v.owned.length ? Math.round(100 * v.picked.length / v.owned.length) : 0}%"></i></div>
+    ${v.picked.length ? `<button class="btn" data-act="refreshval" style="margin-top:10px"${valBusy || !v.stale.length ? ' disabled' : ''}>${v.stale.length ? 'Update ' + v.stale.length + ' price' + (v.stale.length === 1 ? '' : 's') : 'Prices are up to date'}</button>` : ''}<div class="msg ok" id="valMsg"></div></div>`;
+  const top = v.priced.slice().sort((a, b) => C[b.id].kx - C[a.id].kx).slice(0, 6);
+  if (top.length) h += `<h3 class="vh">Most valuable</h3><ul class="list">${top.map(s => thumbRow(s, money(C[s.id].kx), `${esc(C[s.id].ks || '')} ${esc(C[s.id].kn || '')}${C[s.id].kv ? ' · ' + esc(vLabel(C[s.id].kv)) : ''}`)).join('')}</ul>`;
+  // Watchlist
+  const wl = Object.entries(W).sort((a, b) => (b[1].t0 || '').localeCompare(a[1].t0 || ''));
+  h += `<h3 class="vh">Watchlist</h3>`;
+  if (!wl.length) h += `<p class="fine">Open any Pokémon, tap a card picture and choose <b>Watch price</b> to follow it here.</p>`;
+  else {
+    h += `<ul class="list">` + wl.map(([id, w]) => {
+      const s = ALL.find(x => x.dex === w.d);
+      const ch = w.p != null && w.p0 ? Math.round(100 * (w.p - w.p0) / w.p0) : null;
+      const chg = ch == null ? '' : ch > 0 ? `<span class="up">▲ ${ch}%</span>` : ch < 0 ? `<span class="down">▼ ${Math.abs(ch)}%</span>` : '<span class="fine">no change</span>';
+      return `<li class="vrow" data-id="${s ? s.id : ''}"><button class="main" data-act="${s ? 'open' : ''}">${w.i ? `<img src="${esc(w.i)}/low.webp" alt="" loading="lazy" crossorigin="anonymous">` : '<span class="noimg"></span>'}<span class="tx"><span class="nm">${esc(w.nm)}</span><span class="sub">${esc(w.s)} ${esc(w.n)}${w.v ? ' · ' + esc(vLabel(w.v)) : ''}</span><span class="sub">${w.p0 != null ? 'Was ' + money(w.p0) + ' on ' + esc(fmtD(w.t0)) : 'Watching since ' + esc(fmtD(w.t0))} ${chg}</span></span></button><span class="spr">${money(w.p)}<button class="x" data-act="unwatch" data-cid="${esc(id)}" aria-label="Stop watching ${esc(w.nm)}">×</button></span></li>`;
+    }).join('') + `</ul>`;
+  }
+  // Upgrade targets
+  const ups = ALL.filter(s => C[s.id] && C[s.id].u);
+  h += `<h3 class="vh">Upgrade targets</h3>`;
+  h += ups.length ? `<ul class="list">${ups.map(s => { const c = C[s.id]; return thumbRow(s, c.kx != null ? money(c.kx) : '', c.k ? `Now: ${esc(c.ks || '')} ${esc(c.kn || '')}` : (has(s) ? 'No card picked yet' : 'Not owned yet')); }).join('')}</ul>`
+    : `<p class="fine">Turn on <b>Want a better one</b> for a Pokémon and it shows up here with the card you have now.</p>`;
+  // Owned but not picked
+  const todo = v.owned.filter(s => !C[s.id].k);
+  h += `<h3 class="vh">Pick your cards <span class="fine">(${todo.length} left)</span></h3>`;
+  if (!todo.length) h += `<p class="fine">${v.owned.length ? 'Every card you own is picked. Nice.' : 'Mark cards as owned first.'}</p>`;
+  else {
+    h += `<p class="fine" style="margin:0 0 6px">Tap one, find your card under Cards, then choose <b>This is my card</b>. It shows in your binder and counts toward the value.</p>`;
+    h += `<ul class="list">${todo.slice(0, valLimit).map(s => thumbRow(s, '<span class="fine">Pick ›</span>', posText(s))).join('')}</ul>`;
+    if (todo.length > valLimit) h += `<button class="btn more-btn" data-act="morepick">Show ${Math.min(100, todo.length - valLimit)} more</button>`;
+  }
+  view.innerHTML = h;
+  refreshWatch();
+}
+let watchBusy = false;
+async function refreshWatch(force) {
+  const ids = Object.keys(W).filter(id => force || !W[id].t || Date.now() - W[id].t > 12 * 3600000);
+  if (!ids.length || watchBusy) return;
+  watchBusy = true; let changed = false;
+  await pool(ids, 3, async id => {
+    const d = await cardDetail(id); const p = rawPrice(d, W[id] && W[id].v);
+    if (W[id] && !d.stale) { W[id] = { ...W[id], p, t: Date.now() }; if (W[id].p0 == null && p != null) W[id].p0 = p; changed = true; }
+  });
+  watchBusy = false;
+  if (changed) { save(); if (tab === 'value' && $('sheet').hidden) renderValue(); }
+}
+async function refreshValues() {
+  const { stale } = valueStats(); if (!stale.length || valBusy) return;
+  valBusy = true; let done = 0, fail = 0;
+  const btn = view.querySelector('[data-act=refreshval]'); if (btn) btn.disabled = true;
+  const msg = t => { const m = $('valMsg'); if (m) m.textContent = t; };
+  msg(`Updating 0 of ${stale.length}…`);
+  await pool(stale, 3, async s => {
+    const c = C[s.id]; if (!c || !c.k) return;
+    try {
+      const d = await cardDetail(c.k);
+      if (d.stale) { fail++; return; }
+      const p = rawPrice(d, c.kv), e = { ...C[s.id], kt: Date.now() };
+      if (p != null) e.kx = p; else delete e.kx;
+      C[s.id] = e;
+    } catch (err) { fail++; }
+    done++; msg(`Updating ${done} of ${stale.length}…`);
+    if (done % 25 === 0) save();
+  });
+  valBusy = false; save();
+  if (tab === 'value') { renderValue(); msg(fail ? `Updated ${done - fail}. ${fail} couldn't be reached${navigator.onLine ? '; try again later' : ' (offline)'}.` : `Updated ${done} price${done === 1 ? '' : 's'}.`); }
 }
 
 /* ---------- Print tab ---------- */
@@ -254,7 +397,7 @@ function doPrint() {
 window.addEventListener('afterprint', () => { $('printArea').innerHTML = ''; });
 
 /* ---------- Detail, quick add and settings sheet ---------- */
-function openSheet(mode, id) { picAll = false; sheetMode = mode; sheetSlot = id || null; $('sheet').hidden = false; renderSheet(); $('sheetClose').focus(); }
+function openSheet(mode, id) { picAll = false; picSort = 'new'; sheetMode = mode; sheetSlot = id || null; $('sheet').hidden = false; renderSheet(); $('sheetClose').focus(); }
 function closeSheet() { $('sheet').hidden = true; sheetMode = null; sheetSlot = null; if (!$('gate').innerHTML) $('acctBtn').focus(); }
 function renderSheet() {
   if (sheetMode === 'slot') renderSlot();
@@ -276,6 +419,7 @@ function renderSlot() {
     const r = !has(s) ? hardRank()[s.id] : null;
     h += `<div class="diffbox" style="--dc:${TIER[s.tier].c}"><b>${TIER[s.tier].l}</b> · only in ${TIER[s.tier].s}${r ? `<br><span class="fine">#${r} hardest of the ${ALL.filter(x => !has(x) && x.tier).length} you still need</span>` : ''}</div>`;
   }
+  h += mineBlock(s);
   h += `<div class="toggle"><span><b>I have this card</b></span><button class="switch" role="switch" data-act="sw-own" aria-checked="${!!c.o}" aria-label="I have this card"></button></div>
     <div class="toggle"><span><b>Want a better one</b><br><span class="fine">Holo, full art, better condition…</span></span><button class="switch" role="switch" data-act="sw-up" aria-checked="${!!c.u}" aria-label="Want a better one"></button></div>
     <label class="f" style="margin-top:6px">Which card (set, number, condition)<input type="text" id="slotNote" maxlength="200" placeholder="e.g. Stellar Crown 017, full art" value="${esc(c.n || '')}"></label>`;
@@ -286,37 +430,147 @@ function renderSlot() {
     h += Object.keys(byEra).map(Number).sort((a, b) => b - a).map(e => `<p class="setlist"><span class="fine">${esc(DATA.eras[e])}</span><br>${byEra[e].slice().reverse().map(esc).join(' · ')}</p>`).join('');
     if (!s.allEras) h += `<p class="fine">Sword & Shield era onward (from your checklist notes). Older sets aren't listed for Pokémon you already have.</p>`;
   } else h += `<p class="fine">No set data.</p>`;
-  h += `<h3 style="margin-top:16px">Cards</h3><div id="cardPics" data-dex="${s.dex}"><p class="fine">Loading card pictures…</p></div>`;
+  h += `<h3 style="margin-top:16px">Cards</h3><p class="mkt" id="mktLine"></p><div id="cardPics" data-dex="${s.dex}"><p class="fine">Loading card pictures…</p></div>`;
   const art = DATA.art[s.dex];
   if (art) h += `<h3 style="margin-top:16px">Full art and illustration cards</h3><ul class="artlist">${art.map(a => `<li>${esc(a)}</li>`).join('')}</ul>`;
   h += `<h3 style="margin-top:16px">Shop for one</h3>${searchLinks(s)}`;
   h += `<div class="row sp" style="margin-top:18px"><button class="btn" data-act="step" data-d="-1"${idx <= 0 ? ' disabled' : ''}>‹ Previous</button><button class="btn" data-act="step" data-d="1"${idx >= ALL.length - 1 ? ' disabled' : ''}>Next ›</button></div>`;
   $('sheetBody').innerHTML = h;
+  paintMarketLine();
   loadPics(s);
 }
 
-/* ---------- Card pictures ---------- */
+/* ---------- Card pictures and live prices ---------- */
 const SET_POS = Object.fromEntries(DATA.sets.map(([n], i) => [norm(n), i]));
-let picCache = {}, picAll = false;
+let picCache = {}, picAll = false, picSort = 'new';
+const PRICE = {};   // TCGdex card id -> price record (or null if it has none)
+const ownerOf = id => { for (const k in C) if (C[k].k === id) return k; return null; };
+function priceText(id) {
+  const d = PRICE[id];
+  if (d === undefined) return '<span class="fine">…</span>';
+  const p = d ? rawPrice(d) : null;
+  return p == null ? '<span class="fine">no price</span>' : money(p) + (variants(d).length > 1 ? '<span class="fine">+</span>' : '');
+}
+function picHTML(s, c) {
+  const mine = (C[s.id] || {}).k === c.id;
+  return `<button class="pic" data-act="zoom" data-cid="${esc(c.id)}" aria-label="${esc(c.name)}, ${esc(c.setName)} ${esc(c.num)}${mine ? ', your card' : ''}"><span class="pw">${c.img ? `<img src="${esc(thumb(c))}" alt="" loading="lazy" decoding="async" crossorigin="anonymous">` : '<span class="noimg">No picture</span>'}${mine ? '<span class="tag mine">Mine</span>' : ''}${W[c.id] ? '<span class="tag star" aria-label="Watching">★</span>' : ''}</span><span class="cap"><b>${esc(c.setName)}</b> · ${esc(c.num)}</span><span class="pr" data-cid="${esc(c.id)}">${priceText(c.id)}</span></button>`;
+}
+function paintPrice(id) { view.ownerDocument.querySelectorAll(`.pr[data-cid="${CSS.escape(id)}"]`).forEach(el => { el.innerHTML = priceText(id); }); }
+async function priceAll(list, onStep) {
+  const need = list.filter(c => PRICE[c.id] === undefined || (PRICE[c.id] && Date.now() - PRICE[c.id].at > 12 * 3600000));
+  let done = 0;
+  await pool(need, 4, async c => {
+    try { PRICE[c.id] = await cardDetail(c.id); } catch (e) { if (PRICE[c.id] === undefined) PRICE[c.id] = null; }
+    done++; paintPrice(c.id); if (onStep) onStep(done, need.length);
+  });
+}
 async function loadPics(s) {
   const box = () => { const el = $('cardPics'); return el && +el.dataset.dex === s.dex ? el : null; };
   let list = picCache[s.dex];
   if (!list) {
-    try { list = await cardsFor(s.dex, s.name, n => (n && SET_POS[norm(n)] !== undefined) ? SET_POS[norm(n)] : -1); picCache[s.dex] = list; }
+    try { list = await cardsFor(s.dex, s.name, n => (n && SET_POS[norm(n)] !== undefined) ? SET_POS[norm(n)] : -1, n => MATCH(n).includes(s.dex)); picCache[s.dex] = list; }
     catch (e) { const el = box(); if (el) el.innerHTML = `<p class="fine">Couldn't load card pictures${navigator.onLine ? '' : ' (you\'re offline)'}. <button class="link" data-act="retrypics" style="padding:0">Try again</button></p>`; return; }
   }
-  const el = box(); if (!el) return;
+  list.forEach(c => { if (PRICE[c.id] === undefined) { const old = cachedDetail(c.id); if (old) PRICE[c.id] = old; } });
+  let el = box(); if (!el) return;
   if (!list.length) { el.innerHTML = `<p class="fine">No card pictures found for ${esc(s.name)}.</p>`; return; }
-  const shown = picAll ? list : list.slice(0, 12);
-  el.innerHTML = `<p class="fine" style="margin:0 0 8px">${list.length} card${list.length === 1 ? '' : 's'}, newest first. Tap one to see it bigger.</p><div class="pics">` +
-    shown.map((c, i) => `<button class="pic" data-act="zoom" data-i="${i}" aria-label="${esc(c.name)}, ${esc(c.setName)} ${esc(c.num)}">${c.img ? `<img src="${esc(thumb(c))}" alt="" loading="lazy" decoding="async">` : '<span class="noimg">No picture</span>'}<span class="cap"><b>${esc(c.setName)}</b> · ${esc(c.num)}</span></button>`).join('') +
-    `</div>` + (list.length > shown.length ? `<button class="btn more-btn" data-act="allpics">Show all ${list.length}</button>` : '');
+  const sortChips = `<div class="chips" role="group" aria-label="Sort cards" style="margin-bottom:8px">${[['new', 'Newest'], ['low', 'Cheapest'], ['high', 'Priciest']].map(([v, l]) => `<button class="chip sm" data-psort="${v}" aria-pressed="${picSort === v}">${l}</button>`).join('')}</div>`;
+  let order = list;
+  if (picSort !== 'new') {
+    const missing = list.filter(c => PRICE[c.id] === undefined).length;
+    if (missing) {
+      el.innerHTML = sortChips + `<p class="fine">Checking prices for ${list.length} cards… <span id="picProg">0</span> of ${missing}</p>`;
+      await priceAll(list, (n) => { const pg = $('picProg'); if (pg) pg.textContent = n; });
+      el = box(); if (!el) return;
+    }
+    const val = c => { const p = PRICE[c.id] ? rawPrice(PRICE[c.id]) : null; return p == null ? (picSort === 'low' ? Infinity : -Infinity) : p; };
+    order = list.slice().sort((a, b) => picSort === 'low' ? val(a) - val(b) : val(b) - val(a));
+  }
+  const shown = picAll ? order : order.slice(0, 12);
+  el.innerHTML = sortChips + `<p class="fine" style="margin:0 0 8px">${list.length} card${list.length === 1 ? '' : 's'}${picSort === 'new' ? ', newest first' : picSort === 'low' ? ', cheapest first' : ', priciest first'}. Raw TCGplayer market price under each (+ means other versions too). Tap one for prices and links.</p><div class="pics">` +
+    shown.map(c => picHTML(s, c)).join('') + `</div>` + (order.length > shown.length ? `<button class="btn more-btn" data-act="allpics">Show all ${order.length}</button>` : '');
+  priceAll(shown);
 }
-function zoom(c) {
+function mineBlock(s) {
+  const c = C[s.id] || {};
+  if (c.k) return `<div class="mycard">${c.ki ? `<img src="${esc(c.ki)}/low.webp" alt="" crossorigin="anonymous">` : ''}<div><span class="fine">Your card</span><br><b>${esc(c.ks || '')} ${esc(c.kn || '')}</b>${c.kv ? ' · ' + esc(vLabel(c.kv)) : ''}<br>${c.kx ? `<b>${money(c.kx)}</b> <span class="fine">raw · checked ${esc(ago(c.kt))}</span>` : '<span class="fine">No price yet</span>'}</div></div>`;
+  if (has(s)) return `<p class="fine hint">Tap your card under <b>Cards</b> below, then <b>This is my card</b>. Its picture goes in your binder and its value is tracked.</p>`;
+  return '';
+}
+function paintMarketLine() {
+  const el = $('mktLine'), s = BY_ID[sheetSlot]; if (!el || !s) return;
+  const m = M && marketFor(M, s.dex);
+  el.innerHTML = m && m.opts.length ? `Cheapest raw copy: <b>${money(m.opts[0].p)}</b> · ${esc(m.opts[0].set)} ${esc(m.opts[0].num)} <span class="fine">(${m.count} printing${m.count === 1 ? '' : 's'} on TCGplayer, prices from ${esc(ago(M.updated))})</span>` : '';
+}
+
+/* ---------- Card close-up: prices, "This is my card", watch, links ---------- */
+let LB = null;   // { c, d, v, sid, err }
+async function zoom(c) {
+  const sid = sheetSlot, e = C[sid] || {};
+  LB = { c, d: PRICE[c.id] || cachedDetail(c.id) || null, v: e.k === c.id ? e.kv : (W[c.id] ? W[c.id].v : null), sid, err: false };
+  paintLB(); $('lightbox').hidden = false;
+  const f = $('lightbox').querySelector('[data-act=lbclose]'); if (f) f.focus();
+  if (!LB.d || LB.d.stale || Date.now() - LB.d.at > 12 * 3600000) {
+    try { const d = await cardDetail(c.id); PRICE[c.id] = d; paintPrice(c.id); if (LB && LB.c.id === c.id) { LB.d = d; paintLB(); } }
+    catch (err) { if (LB && LB.c.id === c.id) { LB.err = true; paintLB(); } }
+  }
+}
+function trendLine(cm) {
+  if (!cm) return '';
+  const a7 = cm.a7 || cm.ha7, a30 = cm.a30 || cm.ha30, tr = cm.tr || cm.htr;
+  if (!a7 && !tr) return '';
+  const pct = a7 && a30 ? Math.round(100 * (a7 - a30) / a30) : null;
+  const arrow = pct == null ? '' : pct > 2 ? `<span class="up">▲ ${pct}%</span>` : pct < -2 ? `<span class="down">▼ ${Math.abs(pct)}%</span>` : '<span class="fine">flat</span>';
+  return `<p class="trend">Cardmarket (Europe): trend ${eur(tr)} · last 7 days ${eur(a7)} · last 30 days ${eur(a30)} ${pct == null ? '' : '· week vs month ' + arrow}</p>`;
+}
+function paintLB() {
+  if (!LB) return;
+  const { c, d, sid } = LB, e = C[sid] || {}, mine = e.k === c.id, watching = !!W[c.id];
+  const vs = variants(d), v = LB.v && vs.includes(LB.v) ? LB.v : defaultVariant(d);
+  let pr;
+  if (!d) pr = `<p class="fine">${LB.err ? 'Couldn\'t load prices' + (navigator.onLine ? '.' : ' (you\'re offline).') : 'Loading prices…'}</p>`;
+  else if (!vs.length && !trendLine(d.cm)) pr = `<p class="fine">No sales data for this card yet.</p>`;
+  else {
+    pr = vs.length ? `<table class="ptab"><thead><tr><th>Version</th><th>Market</th><th>Lowest listed</th></tr></thead><tbody>${vs.map(k => `<tr${k === v && vs.length > 1 ? ' class="sel"' : ''}><td>${vs.length > 1 ? `<button class="link" data-lbv="${esc(k)}" aria-pressed="${k === v}">${esc(vLabel(k))}</button>` : esc(vLabel(k))}</td><td><b>${money(d.tp[k].m)}</b></td><td>${money(d.tp[k].l)}</td></tr>`).join('')}</tbody></table>
+      <p class="fine" style="margin:4px 0 0">TCGplayer market price = what it has recently sold for, raw, near mint. ${d.tpAt ? 'Updated ' + esc(ago(d.tpAt)) + '.' : ''}${d.stale ? ' (Saved copy, you\'re offline.)' : ''}${vs.length > 1 ? ' Tap a version to choose yours.' : ''}</p>` : '';
+    pr += trendLine(d.cm);
+  }
   const lb = $('lightbox');
-  lb.innerHTML = `<div class="lbin"><img src="${esc(large(c))}" alt="${esc(c.name)}, ${esc(c.setName)} ${esc(c.num)}"><p><b>${esc(c.name)}</b><br>${esc(c.setName)} · #${esc(c.num)}</p>
-    <div class="links" style="justify-content:center"><a class="btn sm" href="https://www.tcgplayer.com/search/pokemon/product?q=${encodeURIComponent(c.name + ' ' + c.setName)}" target="_blank" rel="noopener">Find on TCGplayer</a><button class="btn sm" data-act="lbclose">Close</button></div></div>`;
-  lb.hidden = false; lb.querySelector('[data-act=lbclose]').focus();
+  lb.innerHTML = `<div class="lbin"><img src="${esc(large(c))}" alt="${esc(c.name)}, ${esc(c.setName)} ${esc(c.num)}" crossorigin="anonymous"><p class="lbt"><b>${esc(c.name)}</b><br>${esc((d && d.setName) || c.setName)} · #${esc(c.num)}${d && d.official ? '/' + d.official : ''}${d && d.rarity ? ' · ' + esc(d.rarity) : ''}</p>
+    <div class="lbbox">${pr}
+    <div class="row" style="margin-top:10px">${sid ? `<button class="btn ${mine ? '' : 'pri'}" data-act="lbmine" aria-pressed="${mine}">${mine ? '✓ Your card · Unpick' : 'This is my card'}</button>` : ''}<button class="btn" data-act="lbwatch" aria-pressed="${watching}">${watching ? '★ Watching' : '☆ Watch price'}</button></div>
+    <div class="msg ok" id="lbMsg"></div>
+    <div class="links"><a class="btn sm" href="${esc(priceChartingUrl(c, d))}" target="_blank" rel="noopener">PriceCharting</a><a class="btn sm" href="${esc(ebaySoldUrl(c, d))}" target="_blank" rel="noopener">eBay sold</a><a class="btn sm" href="${esc(tcgplayerUrl(c, d, v))}" target="_blank" rel="noopener">TCGplayer</a><button class="btn sm" data-act="lbclose">Close</button></div></div></div>`;
+}
+function lbMsg(t) { const m = $('lbMsg'); if (m) m.textContent = t; }
+function setMine() {
+  const { c, d, sid } = LB; if (!sid) return;
+  const e = { ...(C[sid] || {}) }, v = LB.v || defaultVariant(d), s = BY_ID[sid];
+  if (e.k === c.id) { ['k', 'ki', 'ks', 'kn', 'kv', 'kx', 'kt'].forEach(k => delete e[k]); lbMsg('Unpicked. ' + s.name + ' is still marked as owned.'); }
+  else {
+    const was = !!e.o;
+    Object.assign(e, { o: 1, k: c.id, ki: c.img || '', ks: (d && d.setName) || c.setName, kn: c.num, kv: v || '', kx: rawPrice(d, v), kt: Date.now() });
+    if (e.kx == null) delete e.kx;
+    lbMsg(was ? 'Saved as your ' + s.name + '.' : 'Saved, and ' + s.name + ' is now marked as owned.');
+  }
+  C[sid] = e; save();
+}
+function toggleWatch() {
+  const { c, d } = LB, v = LB.v || defaultVariant(d);
+  if (W[c.id]) { delete W[c.id]; lbMsg('Removed from your watchlist.'); }
+  else {
+    if (Object.keys(W).length >= 200) { lbMsg('Your watchlist is full (200). Remove some first.'); return; }
+    const p = rawPrice(d, v), s = BY_ID[LB.sid];
+    W[c.id] = { d: s ? s.dex : 0, nm: c.name, s: (d && d.setName) || c.setName, n: c.num, i: c.img || '', v: v || '', p0: p, t0: today(), p, t: Date.now() };
+    lbMsg(p == null ? 'Watching. No price yet; it will show once there are sales.' : 'Watching from ' + money(p) + '. See it in the Value tab.');
+  }
+  save();
+}
+function chooseVersion(k) {
+  LB.v = k;
+  const { c, d, sid } = LB, e = C[sid];
+  if (e && e.k === c.id) { C[sid] = { ...e, kv: k, kx: rawPrice(d, k), kt: Date.now() }; if (C[sid].kx == null) delete C[sid].kx; save(); }
+  if (W[c.id]) { const p = rawPrice(d, k); W[c.id] = { ...W[c.id], v: k, p0: p, t0: today(), p, t: Date.now() }; save(); }
 }
 let qaNum = '';
 function renderQuick() {
@@ -370,30 +624,32 @@ function doImport(text) {
   let o;
   try { o = JSON.parse(text); } catch (e) { throw new Error('That file is not valid JSON.'); }
   if (!o || o.kind !== 'dex-binder-backup' || typeof o.cards !== 'object') throw new Error('That file is not a Dex Binder backup.');
-  let added = 0, notes = 0, skipped = 0;
+  let added = 0, notes = 0, skipped = 0, picks = 0, watched = 0;
   for (const id in o.cards) {
     const src = o.cards[id]; if (!BY_ID[id]) { skipped++; continue; }
     const e = { ...(C[id] || {}) };
     if (src.o && !e.o) { e.o = 1; added++; }
     if (src.u) e.u = 1;
     if (src.n && !e.n) { e.n = String(src.n).slice(0, 200); notes++; }
+    if (src.k && !e.k && typeof src.k === 'string') { picks++; for (const k of ['k', 'ki', 'ks', 'kn', 'kv']) if (typeof src[k] === 'string') e[k] = src[k].slice(0, 300); if (typeof src.kx === 'number') e.kx = src.kx; if (typeof src.kt === 'number') e.kt = src.kt; }
     if (Object.keys(e).length) C[id] = e;
   }
+  if (o.watch && typeof o.watch === 'object') for (const id in o.watch) { if (!W[id] && Object.keys(W).length < 200 && o.watch[id] && typeof o.watch[id] === 'object') { W[id] = { ...o.watch[id] }; watched++; } }
   if (o.settings && o.settings.per) { P.per = o.settings.per === 9 ? 9 : 12; buildLayout(); }
   save();
-  return `Added ${added} card${added === 1 ? '' : 's'}${notes ? ' and ' + notes + ' note' + (notes === 1 ? '' : 's') : ''}.${skipped ? ' Skipped ' + skipped + ' Mega, form or V slots that are no longer in the binder.' : ''}`;
+  return `Added ${added} card${added === 1 ? '' : 's'}${notes ? ', ' + notes + ' note' + (notes === 1 ? '' : 's') : ''}${picks ? ', ' + picks + ' picked card' + (picks === 1 ? '' : 's') : ''}${watched ? ', ' + watched + ' watched' : ''}.${skipped ? ' Skipped ' + skipped + ' Mega, form or V slots that are no longer in the binder.' : ''}`;
 }
 function csvText() {
   const q = v => '"' + String(v == null ? '' : v).replace(/"/g, '""') + '"';
-  const rows = [['Dex #', 'Name', 'Page', 'Pocket', 'Have', 'Upgrade wanted', 'Note', 'Difficulty', 'Sets']];
-  ALL.forEach(s => { const c = C[s.id] || {}, p = POS[s.id]; rows.push([s.dex, s.name, p.page, p.pocket, c.o ? 'Yes' : '', c.u ? 'Yes' : '', c.n || '', s.tier ? TIER[s.tier].l + ' (' + TIER[s.tier].s + ')' : '', s.sets.map(setName).join('; ')]); });
+  const rows = [['Dex #', 'Name', 'Page', 'Pocket', 'Have', 'My card', 'Version', 'Value (USD, raw)', 'Upgrade wanted', 'Note', 'Difficulty', 'Cheapest raw (USD)', 'Sets']];
+  ALL.forEach(s => { const c = C[s.id] || {}, p = POS[s.id], m = M && marketFor(M, s.dex); rows.push([s.dex, s.name, p.page, p.pocket, c.o ? 'Yes' : '', c.k ? `${c.ks || ''} ${c.kn || ''}`.trim() : '', c.kv ? vLabel(c.kv) : '', c.kx != null ? c.kx.toFixed(2) : '', c.u ? 'Yes' : '', c.n || '', s.tier ? TIER[s.tier].l + ' (' + TIER[s.tier].s + ')' : '', m && m.opts.length ? m.opts[0].p.toFixed(2) : '', s.sets.map(setName).join('; ')]); });
   return rows.map(r => r.map(q).join(',')).join('\r\n');
 }
 
 /* ---------- Navigation ---------- */
 function render() {
   document.querySelectorAll('.tab').forEach(b => b.setAttribute('aria-selected', b.dataset.tab === tab));
-  if (tab === 'dex') renderDex(); else if (tab === 'binder') renderBinder(); else if (tab === 'need') renderNeed(); else renderPrint();
+  if (tab === 'dex') renderDex(); else if (tab === 'binder') renderBinder(); else if (tab === 'need') renderNeed(); else if (tab === 'value') renderValue(); else renderPrint();
 }
 document.querySelector('.tabs').addEventListener('click', e => { const b = e.target.closest('.tab'); if (!b) return; tab = b.dataset.tab; render(); window.scrollTo(0, 0); });
 
@@ -402,6 +658,15 @@ let qT = null;
 view.addEventListener('input', e => {
   const t = e.target;
   if (t.id === 'q') { filt.q = t.value.slice(0, 40); filt.limit = 150; clearTimeout(qT); qT = setTimeout(refreshList, 180); }
+  if (t.id === 'showQ') {
+    const q = norm(t.value), num = /^#?\d+$/.test(t.value.trim()) ? String(parseInt(t.value.replace('#', ''), 10)) : null;
+    let any = false;
+    view.querySelectorAll('#showList .srow').forEach(li => {
+      const [k, d] = [li.dataset.k.slice(0, li.dataset.k.lastIndexOf(' ')), li.dataset.k.slice(li.dataset.k.lastIndexOf(' ') + 1)];
+      const ok = num ? d === num : (!q || k.includes(q)); li.hidden = !ok; if (ok) any = true;
+    });
+    $('showNone').hidden = any;
+  }
   if (t.id === 'pFrom') { printOpt.from = t.value; clearTimeout(qT); qT = setTimeout(() => { renderPrint(); const f = $('pFrom'); if (f) { f.focus(); } }, 400); }
   if (t.id === 'pTo') { printOpt.to = t.value; clearTimeout(qT); qT = setTimeout(() => { renderPrint(); const f = $('pTo'); if (f) { f.focus(); } }, 400); }
 });
@@ -429,6 +694,10 @@ view.addEventListener('click', async e => {
   else if (act === 'morelist') { filt.limit += 300; renderDex(); }
   else if (act === 'clearf') { filt = { q: '', show: 'all', tier: 0, gen: 0, sort: 'dex', limit: 150 }; renderDex(); }
   else if (act === 'pg') { binderPage += +a.dataset.d; renderBinder(); }
+  else if (act === 'refreshval') refreshValues();
+  else if (act === 'retrymkt') { M = undefined; render(); loadMarket(); }
+  else if (act === 'morepick') { valLimit += 100; renderValue(); }
+  else if (act === 'unwatch') { delete W[a.dataset.cid]; save(); renderValue(); }
   else if (act === 'print') doPrint();
   else if (act === 'copyneed') {
     const m = $('needMsg');
@@ -451,10 +720,21 @@ $('sheetClose').addEventListener('click', () => { closeSheet(); render(); });
 $('sheet').addEventListener('click', e => { if (e.target === $('sheet')) { closeSheet(); render(); } });
 document.addEventListener('keydown', e => {
   if (e.key !== 'Escape') return;
-  if (!$('lightbox').hidden) { $('lightbox').hidden = true; return; }
+  if (!$('lightbox').hidden) { closeLB(); return; }
   if (!$('sheet').hidden) { closeSheet(); render(); }
 });
-$('lightbox').addEventListener('click', e => { if (e.target === $('lightbox') || e.target.closest('[data-act=lbclose]')) { $('lightbox').hidden = true; $('lightbox').innerHTML = ''; } });
+function closeLB() {
+  const changed = LB && LB.changed; $('lightbox').hidden = true; $('lightbox').innerHTML = ''; LB = null;
+  if (changed) { if (sheetMode === 'slot') { const pn = $('sheet').querySelector('.panel'), top = pn.scrollTop; renderSlot(); pn.scrollTop = top; } else render(); }
+}
+$('lightbox').addEventListener('click', e => {
+  if (e.target === $('lightbox') || e.target.closest('[data-act=lbclose]')) { closeLB(); return; }
+  if (!LB) return;
+  const vb = e.target.closest('[data-lbv]'); if (vb) { chooseVersion(vb.dataset.lbv); LB.changed = true; paintLB(); return; }
+  const a = e.target.closest('[data-act]'); if (!a) return;
+  if (a.dataset.act === 'lbmine') { setMine(); LB.changed = true; const m = $('lbMsg').textContent; paintLB(); lbMsg(m); }
+  if (a.dataset.act === 'lbwatch') { toggleWatch(); LB.changed = true; const m = $('lbMsg').textContent; paintLB(); lbMsg(m); }
+});
 let noteT = null;
 $('sheetBody').addEventListener('input', e => {
   const t = e.target;
@@ -474,22 +754,23 @@ $('sheetBody').addEventListener('click', async e => {
     if (k === 'per') P.per = +v;
     buildLayout(); save(); renderAccount(); return;
   }
+  const ps = e.target.closest('[data-psort]'); if (ps) { picSort = ps.dataset.psort; picAll = false; loadPics(BY_ID[sheetSlot]); return; }
   const a = e.target.closest('[data-act]'); if (!a) return;
   const act = a.dataset.act;
-  if (act === 'zoom') { const list = picCache[BY_ID[sheetSlot].dex]; if (list) zoom(list[+a.dataset.i]); return; }
+  if (act === 'zoom') { const list = picCache[BY_ID[sheetSlot].dex], c = list && list.find(x => x.id === a.dataset.cid); if (c) zoom(c); return; }
   if (act === 'allpics') { picAll = true; loadPics(BY_ID[sheetSlot]); return; }
   if (act === 'retrypics') { delete picCache[BY_ID[sheetSlot].dex]; loadPics(BY_ID[sheetSlot]); return; }
   if (act === 'sw-own') { const s = BY_ID[sheetSlot]; setHave(s.id, !has(s)); renderSlot(); }
   else if (act === 'sw-up') { const c = { ...(C[sheetSlot] || {}) }; if (c.u) delete c.u; else c.u = 1; if (Object.keys(c).length) C[sheetSlot] = c; else delete C[sheetSlot]; save(); renderSlot(); }
   else if (act === 'goto') gotoSlot(sheetSlot);
-  else if (act === 'step') { const n = ALL[BY_ID[sheetSlot].order + (+a.dataset.d)]; if (n) { sheetSlot = n.id; picAll = false; $('sheet').querySelector('.panel').scrollTop = 0; renderSlot(); } }
+  else if (act === 'step') { const n = ALL[BY_ID[sheetSlot].order + (+a.dataset.d)]; if (n) { sheetSlot = n.id; picAll = false; picSort = 'new'; $('sheet').querySelector('.panel').scrollTop = 0; renderSlot(); } }
   else if (act === 'qa') {
     const s = BY_ID[a.dataset.id], was = has(s);
     setHave(s.id, !was);
     qaNum = ''; renderQuick();
     const m = $('qaMsg'); if (m) m.textContent = was ? `Removed ${s.name}.` : `Added ${s.name} · ${posText(s)}`;
   }
-  else if (act === 'export') { flush(); const m = $('dataMsg'); m.textContent = await shareOrDownload('dex-binder-' + today() + '.json', JSON.stringify({ app: APP_NAME, kind: 'dex-binder-backup', v: 1, exported: today(), cards: C, settings: P }, null, 1), 'application/json'); }
+  else if (act === 'export') { flush(); const m = $('dataMsg'); m.textContent = await shareOrDownload('dex-binder-' + today() + '.json', JSON.stringify({ app: APP_NAME, kind: 'dex-binder-backup', v: 3, exported: today(), cards: C, settings: P, watch: W }, null, 1), 'application/json'); }
   else if (act === 'csv') { const m = $('dataMsg'); m.textContent = await shareOrDownload('dex-binder-' + today() + '.csv', csvText(), 'text/csv'); }
   else if (act === 'rmfam') { const em = a.dataset.email; if (confirm('Remove ' + em + '? Their data stays, but they lose access to both apps.')) { try { await be.setFamily(familyCache.filter(x => x !== em)); familyCache = familyCache.filter(x => x !== em); paintFamily(); } catch (err) { $('famMsg').textContent = 'Could not save.'; } } }
   else if (act === 'signout') { closeSheet(); if (be) be.signOutUser(); }
@@ -581,7 +862,7 @@ async function startApp() {
   catch (e) { showGate('loaderr'); return; }
   store.onStatus(st => { lastSt = st; showStatus(); });
   $('acctBtn').textContent = me.role === 'local' ? '⚙' : ((me.name || me.email || '·').trim().charAt(0).toUpperCase() || '·');
-  showGate(null); tab = 'dex'; render(); showStatus();
+  showGate(null); tab = 'dex'; M = undefined; loadMarket(); render(); showStatus();
 }
 $('gate').addEventListener('click', async e => {
   const g = e.target.closest('[data-gate]');
