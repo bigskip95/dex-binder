@@ -536,11 +536,11 @@ function paintLB() {
     pr += trendLine(d.cm);
   }
   const lb = $('lightbox');
-  lb.innerHTML = `<div class="lbin"><img src="${esc(large(c))}" alt="${esc(c.name)}, ${esc(c.setName)} ${esc(c.num)}" crossorigin="anonymous"><p class="lbt"><b>${esc(c.name)}</b><br>${esc((d && d.setName) || c.setName)} · #${esc(c.num)}${d && d.official ? '/' + d.official : ''}${d && d.rarity ? ' · ' + esc(d.rarity) : ''}</p>
+  lb.innerHTML = `<button class="lbx" data-act="lbclose" aria-label="Close">×</button><div class="lbin"><img src="${esc(large(c))}" alt="${esc(c.name)}, ${esc(c.setName)} ${esc(c.num)}" crossorigin="anonymous"><p class="lbt"><b>${esc(c.name)}</b><br>${esc((d && d.setName) || c.setName)} · #${esc(c.num)}${d && d.official ? '/' + d.official : ''}${d && d.rarity ? ' · ' + esc(d.rarity) : ''}</p>
     <div class="lbbox">${pr}
     <div class="row" style="margin-top:10px">${sid ? `<button class="btn ${mine ? '' : 'pri'}" data-act="lbmine" aria-pressed="${mine}">${mine ? '✓ Your card · Unpick' : 'This is my card'}</button>` : ''}<button class="btn" data-act="lbwatch" aria-pressed="${watching}">${watching ? '★ Watching' : '☆ Watch price'}</button></div>
     <div class="msg ok" id="lbMsg"></div>
-    <div class="links"><a class="btn sm" href="${esc(priceChartingUrl(c, d))}" target="_blank" rel="noopener">PriceCharting</a><a class="btn sm" href="${esc(ebaySoldUrl(c, d))}" target="_blank" rel="noopener">eBay sold</a><a class="btn sm" href="${esc(tcgplayerUrl(c, d, v))}" target="_blank" rel="noopener">TCGplayer</a><button class="btn sm" data-act="lbclose">Close</button></div></div></div>`;
+    <div class="links"><a class="btn sm" href="${esc(priceChartingUrl(c, d))}" target="_blank" rel="noopener">PriceCharting</a><a class="btn sm" href="${esc(ebaySoldUrl(c, d))}" target="_blank" rel="noopener">eBay sold</a><a class="btn sm" href="${esc(tcgplayerUrl(c, d, v))}" target="_blank" rel="noopener">TCGplayer</a></div></div></div>`;
 }
 function lbMsg(t) { const m = $('lbMsg'); if (m) m.textContent = t; }
 function setMine() {
