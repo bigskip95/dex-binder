@@ -1,0 +1,36 @@
+# Rebuilds data/prices.json every night from TCGplayer prices (via tcgcsv.com) and commits it.
+# GitHub Pages then republishes the site with the new prices. Run it by hand any time:
+# Actions tab > Update prices > Run workflow.
+name: Update prices
+
+on:
+  schedule:
+    - cron: '23 3 * * *'   # 3:23 UTC = 10:23 pm Eastern (tcgcsv refreshes around 8 pm Eastern)
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: prices
+  cancel-in-progress: false
+
+jobs:
+  prices:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Build prices
+        run: node tools/build-prices.mjs data/prices.json
+      - name: Commit if changed
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/prices.json
+          if git diff --cached --quiet; then echo "No price changes."; exit 0; fi
+          git commit -m "Update prices $(date -u +%Y-%m-%d)"
+          git push
