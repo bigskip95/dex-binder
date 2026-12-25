@@ -1,15 +1,15 @@
-# Rebuilds data/prices.json every night from TCGplayer prices (via tcgcsv.com) and commits it.
-# GitHub Pages then republishes the site with the new prices. Run it by hand any time:
-# Actions tab > Update prices > Run workflow.
+# Rebuilds data/prices.json every night from TCGplayer prices (via tcgcsv.com) and commits it, then asks
+# GitHub Pages to republish the site. Run it by hand any time: Actions tab > Update prices > Run workflow.
 name: Update prices
 
 on:
   schedule:
-    - cron: '23 3 * * *'   # 3:23 UTC = 10:23 pm Eastern (tcgcsv refreshes around 8 pm Eastern)
+    - cron: '23 3 * * *'   # 3:23 UTC = 10:23 pm Eastern (tcgcsv refreshes around 3 pm Eastern)
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: write   # commit data/prices.json
+  pages: write      # ask Pages to rebuild: pushes made by this workflow don't trigger a Pages build on their own
 
 concurrency:
   group: prices
@@ -18,7 +18,7 @@ concurrency:
 jobs:
   prices:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -27,10 +27,19 @@ jobs:
       - name: Build prices
         run: node tools/build-prices.mjs data/prices.json
       - name: Commit if changed
+        id: commit
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add data/prices.json
-          if git diff --cached --quiet; then echo "No price changes."; exit 0; fi
+          if git diff --cached --quiet; then echo "No price changes."; echo "changed=false" >> "$GITHUB_OUTPUT"; exit 0; fi
           git commit -m "Update prices $(date -u +%Y-%m-%d)"
           git push
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+      - name: Republish the site
+        if: steps.commit.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api --method POST "repos/${GITHUB_REPOSITORY}/pages/builds" --silent && echo "Pages build requested." \
+            || echo "::warning::Prices were saved, but GitHub didn't accept the Pages rebuild request. The site picks them up on your next push."
