@@ -203,7 +203,9 @@ details.more summary { cursor: pointer; font-size: 13.5px; color: var(--link); m
 /* Detail sheet */
 .sheet { position: fixed; inset: 0; z-index: 20; background: rgba(0,0,0,.45); display: flex; align-items: flex-end; justify-content: center; }
 .sheet .panel { position: relative; background: var(--card); width: 100%; max-width: 720px; max-height: 90vh; overflow: auto; border-radius: 14px 14px 0 0; padding: 18px 16px calc(24px + env(safe-area-inset-bottom, 0px)); }
-.sheet .close { position: absolute; top: 8px; right: 8px; width: 44px; height: 44px; border: 0; background: none; font-size: 28px; color: var(--mute); }
+.sheet .sheetbar { position: sticky; top: 0; height: 0; z-index: 5; }   /* keeps the X in view while you scroll */
+.sheet .close { position: absolute; top: -8px; right: -6px; width: 48px; height: 48px; border-radius: 50%; border: 3px solid #fff; background: #D92D20; color: #fff; font-size: 32px; line-height: 1; font-weight: 700; display: flex; align-items: center; justify-content: center; padding: 0 0 3px; box-shadow: 0 2px 10px rgba(0,0,0,.35); }
+.sheet .close:active { background: #B42318; }
 .sheet h2 { padding-right: 44px; }
 .typeline { display: flex; gap: 6px; flex-wrap: wrap; margin: 6px 0 2px; }
 .tp { font-size: 12px; font-weight: 700; padding: 2px 8px; border-radius: 999px; color: #fff; background: var(--tc); text-transform: capitalize; }

@@ -1,5 +1,5 @@
 // Offline support. Bump VERSION when you change files so phones pick up the new copy.
-const VERSION = 'v7';
+const VERSION = 'v8';
 const CACHE = 'dex-binder-' + VERSION;
 const ASSETS = [
   './', './index.html', './css/app.css', './manifest.webmanifest',
