@@ -1,11 +1,11 @@
-# Dex Binder
+# Skipper-Dex
 
-A tracker for the Pokédex binder challenge that runs as an app on your phone's home screen. The binder is the **base Pokédex: one card per Pokémon, #1 to #1025, in Dex order** (your Base Only list). Any card of a Pokémon counts for its slot.
+The Skipper family's tracker for the Pokédex binder challenge that runs as an app on your phone's home screen. The binder is the **base Pokédex: one card per Pokémon, #1 to #1025, in Dex order** (your Base Only list). Any card of a Pokémon counts for its slot.
 
 - **Difficulty:** every Pokémon you still need is rated by how many sets have a card of it, from Very hard (1 set) to Easy (10+ sets). It shows on the Dex list, on binder pockets and on each Pokémon's page, with "#3 hardest of the 392 you still need".
-- **Card pictures and live prices:** each Pokémon's page shows every English card of it with its raw TCGplayer market price underneath. Sort newest, cheapest or priciest. Tap a card for the close-up: market and lowest-listed price for each version (normal, holo, reverse holo…), the Cardmarket 7-day vs 30-day trend, and one-tap links to **PriceCharting** (sales chart), **eBay sold listings** (raw only: graded results are filtered out) and the exact **TCGplayer** product. Pictures and prices come from [TCGdex](https://tcgdex.dev), free and keyless, fetched by your phone. Card lists are cached for 30 days, prices for 12 hours.
+- **Card pictures and live prices:** each Pokémon's page shows every English card of it with its raw TCGplayer market price underneath. Sort newest, cheapest or priciest. Tap a card for the close-up: US prices for each version (normal, holo, reverse holo…): **Sold** (TCGplayer market price, from recent sales), **Low** and **Mid** (current listings), plus one-tap links to **PriceCharting** (sales chart), **eBay sold listings** (raw only: graded results are filtered out) and the exact **TCGplayer** product. Pictures and prices come from [TCGdex](https://tcgdex.dev), free and keyless, fetched by your phone. Card lists are cached for 7 days (so new sets show up within a week), prices for 12 hours. Only US prices are shown; Pokémon TCG Pocket (phone game) cards are left out.
 - **This is my card:** in the close-up, mark which printing (and version) you own. Its picture fills that pocket in the Binder tab, and its value counts toward your binder's total.
-- **Watchlist:** star any card to follow its price from the day you starred it.
+- **Watchlist:** star any card to follow its price from the day you starred it. The app keeps one price a day for each watched card, so a US 7-day and 30-day trend shows once there's enough history. TCGplayer doesn't publish price history, so this is the only US trend source.
 - **Value tab:** binder value (your picked cards at raw market price), most valuable cards, the watchlist with % change, upgrade targets, and the owned Pokémon you haven't picked a card for yet. **Update prices** refreshes anything older than a day.
 - **Where to find it:** each Pokémon's page lists the sets it appears in, newest first, grouped by era from Wizards of the Coast to Mega Evolution, plus any full-art and illustration cards.
 - **Dex:** search by name or number, filter by missing, have, upgrades, difficulty or generation, and sort by Dex order or hardest first. Tap the circle to mark a card. **Quick add** is for going through a pile: type the Dex number and tap.
@@ -15,6 +15,13 @@ A tracker for the Pokédex binder challenge that runs as an app on your phone's 
 - **Card details:** a "want a better one" flag, a note for which card you have, and search links for TCGplayer, eBay and PriceCharting.
 
 It uses the **same Firebase project and the same accounts as the Workout Tracker**. Each person's binder is private to them.
+
+### How saving works
+
+- **Only what changed is sent.** Each save updates just the cards you touched, so a phone left open for days can't erase cards added on another device.
+- **Devices stay in sync live.** Changes made on another device show up within a second or two ("Updated from another device"). Something you changed but that hasn't been sent yet always wins over an incoming change.
+- **Opens instantly on a weak signal.** The app keeps a copy of your binder on the phone and opens from it right away. The status says "Connecting…" until sign-in is confirmed; anything you change meanwhile is kept and sent once it is. Signing out removes the copy.
+- **Daily backups.** The first time the app opens each day (with a connection), a copy of your binder is saved in your account as `backup-Mon` … `backup-Sun`. Settings > **Daily backups** lists them and can restore one. Existing Firestore rules already cover these; nothing to change.
 
 ---
 
@@ -31,16 +38,22 @@ Nothing to change in Firebase. The sign-in domain and API key restriction you se
 
 ## Prices: one-time setup
 
-Cost to complete and Card show read `data/prices.json`, which a GitHub Action rebuilds every night from TCGplayer prices (through [tcgcsv.com](https://tcgcsv.com), a free mirror; no key, no account). It's about 450 small requests and takes under a minute.
+Cost to complete and Card show read `data/prices.json`, which a GitHub Action rebuilds every night from TCGplayer prices (through [tcgcsv.com](https://tcgcsv.com), a free mirror; no key, no account). It follows tcgcsv's guidance: one request at a time with a short pause, a named User-Agent, and a check of tcgcsv's `last-updated.txt` first, so it does nothing on nights when tcgcsv hasn't changed. A full run is about 450 requests and takes 1 to 2 minutes.
 
 1. Make sure `.github/workflows/prices.yml` is in the repo. GitHub's drag-and-drop sometimes skips folders that start with a dot. If it's missing: **Add file > Create new file**, type `.github/workflows/prices.yml` as the name, paste the file's contents, and commit.
 2. Open the **Actions** tab. If GitHub asks, click **I understand my workflows, go ahead and enable them**.
-3. Click **Update prices** on the left, then **Run workflow > Run workflow**. In about a minute it commits `data/prices.json`, and Pages republishes the site a minute after that.
-4. From then on it runs nightly at about 10:20 pm Eastern. Each run that changes prices adds a small commit from github-actions[bot].
+3. Click **Update prices** on the left, then **Run workflow > Run workflow**. In 1 to 2 minutes it commits `data/prices.json` and then asks GitHub Pages to republish (commits made by a workflow don't do that on their own). Check the **Actions** tab for a "pages build and deployment" run right after.
+4. From then on it runs nightly at about 10:20 pm Eastern and adds a small commit from github-actions[bot] whenever tcgcsv has new prices.
 
-If the run fails at the push step with a 403: **Settings > Actions > General > Workflow permissions > Read and write permissions > Save**, then run it again. If tcgcsv is down or returns too little, the run fails on purpose and keeps yesterday's prices.
+If the run fails at the push step with a 403: **Settings > Actions > General > Workflow permissions > Read and write permissions > Save**, then run it again. The run fails on purpose, keeping yesterday's prices, when the data looks wrong:
 
-How prices are matched: a TCGplayer card counts for a Pokémon if the Pokémon's name is in the card's name ("Alolan Raichu", "Lillie's Clefairy ex", "Pikachu & Zekrom GX" counts for both). Trainers, energy, sealed product, jumbo cards and World Championship deck copies are left out. A longer name wins, so a Porygon-Z card isn't counted for Porygon. Prices are TCGplayer **market** price (recent sales, near mint, raw), or the lowest listing when there haven't been sales.
+- tcgcsv is down, or more than 1 in 10 sets fail or come back empty;
+- fewer than 9 in 10 Pokémon end up with a price;
+- compared with the last good file, the total of the cheapest prices moves more than 40%, or the number of matched cards drops more than 10%.
+
+If a big move is real (a huge reprint, say), run it by hand with `FORCE=1 node tools/build-prices.mjs data/prices.json` and commit the file.
+
+How prices are matched: a TCGplayer card counts for a Pokémon if the Pokémon's name is in the card's name ("Alolan Raichu", "Lillie's Clefairy ex", "Pikachu & Zekrom GX" counts for both). Trainers, energy, sealed product, jumbo cards and World Championship deck copies are left out. A longer name wins, so a Porygon-Z card isn't counted for Porygon. Prices are TCGplayer **market** price (recent sales, near mint, raw), or the lowest listing when there haven't been sales; those show with a `*` in Card show.
 
 ---
 
@@ -74,6 +87,8 @@ That rewrites `js/data.js` and also writes `js/import.json`. Delete that file, o
 - **After any change,** bump `VERSION` in `sw.js` so phones pick up the new version.
 - **Testing on your computer:** run `python3 -m http.server 8000`. Setting `FIREBASE_CONFIG = null` in `js/config.js` gives local mode, with no sign-in.
 - **Security tests:** run `npm install && npm run test:rules`. It needs Node.js and Java, and runs against a local copy of Firebase.
+- **Firebase bundle:** `js/vendor/firebase.js` is built from `tools/vendor-build` (`npm install && npm run build` there). It includes only the Firebase functions the app uses.
+- **Firestore rules live in one repo.** Deploying rules replaces all of them for the project, and this project is shared with the Workout Tracker. Keep one copy of `firestore.rules` as the master (this repo's has the same rules as the Workout Tracker's; only the comments differ) and deploy only from there.
 
 ## Notes and limits
 
@@ -81,6 +96,6 @@ That rewrites `js/data.js` and also writes `js/import.json`. Delete that file, o
 - **Prices are a guide, not an appraisal.** Market price is near mint and before shipping; condition, version and seller fees move real prices. Cheap commons often sell in bulk for less. Graded prices aren't included (PriceCharting's API is paid and can't be called from a public site without exposing its key, so the app links out to it instead).
 - **Card pictures need a connection** the first time you open a Pokémon. Small pictures are then kept on the phone, so picked cards show in your binder offline. TCGdex includes promos and special sets, so you may see more cards than the set count in your difficulty sheet (which leaves promos out).
 - **Placeholders are text only:** no official artwork, so they're quick to print and easy on ink.
-- **Same person on two devices at the same moment:** the later save wins.
+- **Same card changed on two devices before either syncs:** the later save wins for that one card. Different cards never overwrite each other.
 - **Megas, forms and V cards** aren't binder slots any more. If you imported the earlier file, those entries stay in your account but aren't shown.
 - **Difficulty is a snapshot** from your sheet. New sets can make a Pokémon easier, so rebuild the data occasionally.

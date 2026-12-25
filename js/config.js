@@ -1,6 +1,6 @@
 // App settings. This is the only file you edit to connect your own Firebase project.
 
-export const APP_NAME = 'Dex Binder';
+export const APP_NAME = 'Skipper-Dex';
 
 // Paste the web app config from Firebase console > Project settings > General > Your apps.
 // These values are not secrets: Firebase web config is meant to ship in the page.

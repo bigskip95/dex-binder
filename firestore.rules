@@ -1,7 +1,7 @@
 rules_version = '2';
 
-// Security rules for the Workout Tracker and Dex Binder (same Firebase project).
-// BEFORE DEPLOYING: replace you@example.com below with the family admin's email, lowercase.
+// Security rules for the Workout Tracker and Skipper-Dex (same Firebase project).
+// The family admin's email is in isOwner() below, lowercase.
 // It must match OWNER_EMAIL in js/config.js.
 //
 // Who can do what:
@@ -39,7 +39,7 @@ service cloud.firestore {
         && request.resource.data.updatedAt == request.time;
     }
 
-    // users/{uid} and everything under it: workouts (meta/main, sessions/*) and the binder (binder/state).
+    // users/{uid} and everything under it: workouts (meta/main, sessions/*) and the binder (binder/state, binder/backup-*).
     match /users/{uid}/{document=**} {
       allow read, write: if isMember() && request.auth.uid == uid;
     }

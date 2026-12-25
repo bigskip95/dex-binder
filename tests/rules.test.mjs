@@ -1,7 +1,7 @@
 import { initializeTestEnvironment, assertSucceeds, assertFails } from '@firebase/rules-unit-testing';
 import { readFileSync } from 'fs';
 // Tests the real firestore.rules with the admin email swapped for a test address.
-import { doc, getDoc, setDoc, serverTimestamp } from 'firebase/firestore';
+import { doc, getDoc, setDoc, updateDoc, deleteField, FieldPath, serverTimestamp } from 'firebase/firestore';
 const env = await initializeTestEnvironment({ projectId: 'demo-comeback', firestore: { rules: readFileSync(new URL('../firestore.rules', import.meta.url), 'utf8').replace(/myEmail\(\) == '[^']*'/, "myEmail() == 'owner@test.com'"), host: '127.0.0.1', port: 8080 } });
 const ctx = (uid, email, verified=true) => env.authenticatedContext(uid, { email, email_verified: verified }).firestore();
 const owner = ctx('own', 'owner@test.com'), ownerUnv = ctx('own', 'owner@test.com', false);
@@ -37,6 +37,13 @@ const binder = (db, uid) => doc(db, 'users', uid, 'binder', 'state');
 await t('member saves own binder', assertSucceeds(setDoc(binder(amy,'amy'), {v:1, cards:{'25-pikachu':{o:1}}})));
 await t('member cannot read another binder', assertFails(getDoc(binder(ben,'amy'))));
 await t('outsider cannot save a binder', assertFails(setDoc(binder(eve,'eve'), {v:1})));
+await t('member updates one card in own binder', assertSucceeds(updateDoc(binder(amy,'amy'), new FieldPath('cards', '1-bulbasaur'), {o:1}, new FieldPath('watch', 'sv03.5-002'), deleteField())));
+await t('member cannot update one card in another binder', assertFails(updateDoc(binder(ben,'amy'), new FieldPath('cards', '1-bulbasaur'), {o:0})));
+const backup = (db, uid) => doc(db, 'users', uid, 'binder', 'backup-Mon');
+await t('member saves own daily backup', assertSucceeds(setDoc(backup(amy,'amy'), {v:3, cards:{}, backupDay:'2026-12-25'})));
+await t('member cannot read another backup', assertFails(getDoc(backup(ben,'amy'))));
+await t('signed-out user cannot read a binder', assertFails(getDoc(binder(anon,'amy'))));
+await t('unverified member cannot read own binder', assertFails(getDoc(binder(amyUnv,'amy'))));
 await t('owner removes ben', assertSucceeds(setDoc(fam(owner), {emails:['amy@test.com'], updatedAt: serverTimestamp()})));
 await t('removed member loses access', assertFails(getDoc(meta(ben,'ben'))));
 console.log(`\n${pass} passed, ${fail} failed`);

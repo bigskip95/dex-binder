@@ -1,12 +1,12 @@
 {
-  "name": "Dex Binder",
-  "short_name": "Dex Binder",
+  "name": "Skipper-Dex",
+  "short_name": "Skipper-Dex",
   "description": "Pok\u00e9dex binder challenge tracker.",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
-  "background_color": "#EDEFF2",
-  "theme_color": "#24408C",
+  "background_color": "#0F0E10",
+  "theme_color": "#0F0E10",
   "icons": [
     {
       "src": "icons/icon-192.png",

@@ -7,8 +7,8 @@
 import { baseName } from './names.js';
 
 const API = 'https://api.tcgdex.net/v2/en';
-const DAY = 86400000, TTL = 30 * DAY, PRICE_TTL = 12 * 3600000;
-const P_CARDS = 'dex-binder:tcg-cards:v1:', P_DETAIL = 'dex-binder:tcg-card:v1:', K_SETS = 'dex-binder:tcg-sets:v1';
+const DAY = 86400000, TTL = 7 * DAY, PRICE_TTL = 12 * 3600000;   // card lists a week, so new sets show up soon
+const P_CARDS = 'dex-binder:tcg-cards:v1:', P_DETAIL = 'dex-binder:tcg-card:v1:', K_SETS = 'dex-binder:tcg-sets:v2', K_ABBR = 'dex-binder:tcg-abbr:v1';
 
 function cacheGet(k, ttl, stale) {
   try { const r = localStorage.getItem(k); if (!r) return null; const o = JSON.parse(r); return (stale || Date.now() - o.t < (ttl || TTL)) ? o.v : null; } catch (e) { return null; }
@@ -17,12 +17,26 @@ function cacheSet(k, v) {
   const body = JSON.stringify({ t: Date.now(), v });
   try { localStorage.setItem(k, body); }
   catch (e) {
-    // Storage full: drop cached card records (they come back from the network) and try once more.
-    try { Object.keys(localStorage).filter(x => x.startsWith(P_DETAIL) || x.startsWith(P_CARDS)).forEach(x => localStorage.removeItem(x)); localStorage.setItem(k, body); } catch (x) { /* give up quietly */ }
+    // Storage full: drop the older half of the cached card records, then the rest if that wasn't enough.
+    const saved = x => Number((localStorage.getItem(x).match(/^\{"t":(\d+)/) || [])[1]) || 0;
+    try {
+      const old = Object.keys(localStorage).filter(x => x.startsWith(P_DETAIL) || x.startsWith(P_CARDS)).map(x => [saved(x), x]).sort((a, b) => a[0] - b[0]).map(x => x[1]);
+      const half = Math.ceil(old.length / 2);
+      old.slice(0, half).forEach(x => localStorage.removeItem(x));
+      try { localStorage.setItem(k, body); }
+      catch (x) { old.slice(half).forEach(y => localStorage.removeItem(y)); localStorage.setItem(k, body); }
+    } catch (x) { /* give up quietly */ }
   }
 }
 
+// At most 6 requests to TCGdex at once across the whole app; the rest wait their turn.
+let active = 0; const waiting = [];
 async function getJSON(url) {
+  if (active >= 6) await new Promise(res => waiting.push(res)); else active++;
+  try { return await fetchJSON(url); }
+  finally { const next = waiting.shift(); if (next) next(); else active--; }
+}
+async function fetchJSON(url) {
   const ctl = new AbortController(); const tm = setTimeout(() => ctl.abort(), 12000);
   try {
     const r = await fetch(url, { signal: ctl.signal });
@@ -36,27 +50,32 @@ function sets() {
   if (!setsPromise) {
     const hit = cacheGet(K_SETS);
     setsPromise = hit ? Promise.resolve(hit) : getJSON(API + '/sets').then(list => {
-      const m = {}; (list || []).forEach((s, i) => { m[s.id] = { n: s.name, i }; });
+      const m = {}; (list || []).forEach((s, i) => { const cc = s.cardCount || {}; m[s.id] = { n: s.name, i, o: cc.official || 0, t: cc.total || 0 }; });
       cacheSet(K_SETS, m); return m;
-    }).catch(e => { setsPromise = null; throw e; });
+    }).catch(e => { setsPromise = null; const old = cacheGet(K_SETS, 0, true); if (old) return old; throw e; });
   }
   return setsPromise;
 }
 
-// [{ id, num, name, img, setId, setName, order }] newest first.
+// Pokémon TCG Pocket (the phone game) cards share TCGdex with real cards. They aren't physical, so they're left out.
+const isPocket = c => /\/tcgp\//.test(c.img || '') || /^(A\d+[a-z]?|B\d+[a-z]?|P-[AB])$/.test(c.setId || '');
+
+// [{ id, num, name, img, setId, setName, official, total, order }] newest first.
 // isOf(cardName) says whether a card features this Pokémon; setOrder(name) gives a release position when known.
 export async function cardsFor(dex, pokemon, setOrder, isOf) {
   const key = P_CARDS + dex;
   let list = cacheGet(key);
   if (!list) {
-    let raw = [];
+    const old = cacheGet(key, 0, true) || [];   // expired copy, still better than nothing with no signal
+    let raw = [], clean = true;
     for (const url of [`${API}/cards?dexId=eq:${dex}`, `${API}/cards?dexId=${dex}`, `${API}/cards?name=${encodeURIComponent(baseName(pokemon))}`]) {
       try { const r = await getJSON(url); raw = (Array.isArray(r) ? r : []).filter(c => c && c.name && isOf(c.name)); }
-      catch (e) { if (url.includes('name=')) throw e; raw = []; }
+      catch (e) { if (url.includes('name=') && !old.length) throw e; raw = []; clean = false; }
       if (raw.length) break;
     }
     list = raw.map(c => ({ id: c.id, num: String(c.localId || ''), name: c.name, img: c.image || '' }));
-    cacheSet(key, list);
+    if (!list.length) list = old;
+    else if (clean) cacheSet(key, list);   // don't keep an empty or partly failed answer for 30 days
   }
   let setMap = {};
   try { setMap = await sets(); } catch (e) { /* names fall back to set ids */ }
@@ -65,8 +84,47 @@ export async function cardsFor(dex, pokemon, setOrder, isOf) {
     const s = setMap[setId];
     const setName = s ? s.n : setId;
     const known = setOrder(setName);
-    return { ...c, setId, setName, order: s ? s.i : (known >= 0 ? known : -1) };   // TCGdex lists sets oldest to newest
-  }).sort((a, b) => b.order - a.order || a.num.localeCompare(b.num, undefined, { numeric: true }));
+    return { ...c, setId, setName, official: s ? s.o : 0, total: s ? s.t : 0, abbr: abbrs()[setId] || '', order: s ? s.i : (known >= 0 ? known : -1) };   // TCGdex lists sets oldest to newest
+  }).filter(c => !isPocket(c)).sort((a, b) => b.order - a.order || a.num.localeCompare(b.num, undefined, { numeric: true }));
+}
+
+/* ---------- Finding a card: "002/132", "Mega Evolution 2", "MEG 134", "Ivysaur 002/132" ---------- */
+// Set codes printed on cards (MEG, MEW, BS…) only come with each set's full record, so we fetch them
+// for the sets one Pokémon has, the first time you search, and keep them for 30 days.
+let abbrCache = null;
+function abbrs() { if (!abbrCache) abbrCache = cacheGet(K_ABBR) || {}; return abbrCache; }
+export async function loadAbbrs(list) {
+  const have = abbrs(), need = [...new Set(list.map(c => c.setId))].filter(id => !(id in have));
+  if (!need.length) return false;
+  await pool(need, 4, async id => { try { const s = await getJSON(`${API}/sets/${encodeURIComponent(id)}`); have[id] = (s.abbreviation && s.abbreviation.official) || ''; } catch (e) { /* try again next time */ } });
+  cacheSet(K_ABBR, have);
+  list.forEach(c => { c.abbr = have[c.setId] || ''; });
+  return true;
+}
+const normNum = s => String(s || '').toUpperCase().replace(/^([A-Z-]*)0+(?=\d)/, '$1');
+const words = s => String(s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[’'.:&,()]/g, ' ').split(/[\s\-/]+/).filter(Boolean);
+// Returns a test for cards. pokemonWords are dropped from the query, so "Ivysaur 002/132" works on Ivysaur's page.
+export function cardFinder(query, pokemonWords) {
+  let q = String(query || '').replace(/#/g, ' ').trim();
+  const slash = q.match(/([A-Za-z-]*\d+[A-Za-z]*)\s*\/\s*([A-Za-z-]*\d+)/);
+  let num = null, of = null;   // "TG12/TG30": the TG30 is a subset count TCGdex doesn't give, so only the TG12 is checked
+  if (slash) { num = normNum(slash[1]); of = /^\d/.test(slash[2]) ? normNum(slash[2]) : null; q = q.replace(slash[0], ' '); }
+  const skip = new Set(pokemonWords.map(w => w.toLowerCase()));
+  const toks = words(q).filter(t => !skip.has(t));
+  const nums = toks.filter(t => /\d/.test(t)), text = toks.filter(t => !/\d/.test(t));
+  const loose = nums.map(normNum);   // numbers without a slash: the card number, or part of a set name ("151")
+  if (!num && !text.length && !loose.length) return null;
+  return c => {
+    if (num && normNum(c.num) !== num) return false;
+    if (of && c.official && String(c.official) !== of && String(c.total) !== of) return false;
+    const hay = words(c.setName).concat(words(c.name), [String(c.abbr || '').toLowerCase(), String(c.setId || '').toLowerCase()]);
+    for (const t of text) if (!hay.some(h => h.startsWith(t))) return false;
+    const inHay = x => hay.some(h => normNum(h) === x);
+    if (!loose.length) return true;
+    if (loose.every(inHay)) return true;
+    // one of them is the card number and the rest are in the set name
+    return !num && loose.some((x, i) => normNum(c.num) === x && loose.every((y, j) => j === i || inHay(y)));
+  };
 }
 export const thumb = c => c.img ? c.img + '/low.webp' : '';
 export const large = c => c.img ? c.img + '/high.webp' : '';
@@ -74,23 +132,23 @@ export const large = c => c.img ? c.img + '/high.webp' : '';
 /* ---------- Prices ---------- */
 const n2 = v => (typeof v === 'number' && isFinite(v) && v > 0) ? Math.round(v * 100) / 100 : null;
 function slim(c) {
-  const tp = {}, t = c.pricing && c.pricing.tcgplayer, m = c.pricing && c.pricing.cardmarket;
+  // US prices only (TCGplayer). TCGdex also sends Cardmarket's European prices; those are left out.
+  const tp = {}, t = c.pricing && c.pricing.tcgplayer;
   if (t) for (const k in t) {
     const v = t[k];
     if (v && typeof v === 'object') tp[k] = { m: n2(v.marketPrice), l: n2(v.lowPrice), mid: n2(v.midPrice), h: n2(v.highPrice), pid: v.productId || null };
   }
-  const cm = m ? { u: m.unit || 'EUR', tr: n2(m.trend), a1: n2(m.avg1), a7: n2(m.avg7), a30: n2(m.avg30), htr: n2(m['trend-holo']), ha7: n2(m['avg7-holo']), ha30: n2(m['avg30-holo']), at: m.updated || null } : null;
   return {
     id: c.id, name: c.name, num: String(c.localId || ''), img: c.image || '', setName: (c.set && c.set.name) || '',
-    official: (c.set && c.set.cardCount && c.set.cardCount.official) || null, rarity: c.rarity || '',
-    tp, tpAt: (t && t.updated) || null, cm, at: Date.now()
+    official: Number(c.set && c.set.cardCount && c.set.cardCount.official) || null, rarity: c.rarity || '',
+    tp, tpAt: (t && t.updated) || null, at: Date.now()
   };
 }
 const inflight = {};
 // Full record with prices. Fresh copy if under 12 hours old; otherwise the network; if that fails, the old copy (marked stale).
-export async function cardDetail(id, force) {
+export async function cardDetail(id) {
   const k = P_DETAIL + id;
-  if (!force) { const hit = cacheGet(k, PRICE_TTL); if (hit) return hit; }
+  const hit = cacheGet(k, PRICE_TTL); if (hit) return hit;
   if (inflight[id]) return inflight[id];
   inflight[id] = getJSON(`${API}/cards/${encodeURIComponent(id)}`).then(c => { const s = slim(c); cacheSet(k, s); return s; })
     .catch(e => { const old = cacheGet(k, 0, true); if (old) return { ...old, stale: true }; throw e; })
@@ -122,7 +180,7 @@ export function defaultVariant(d) {
   const vs = variants(d);
   return vs.includes('normal') ? 'normal' : vs.includes('holofoil') ? 'holofoil' : vs[0] || '';
 }
-export function tcgplayerId(d, v) {
+function tcgplayerId(d, v) {
   if (!d || !d.tp) return null;
   if (v && d.tp[v] && d.tp[v].pid) return d.tp[v].pid;
   const f = Object.values(d.tp).find(x => x.pid); return f ? f.pid : null;
@@ -163,5 +221,5 @@ export function market() {
 // Cheapest options for a Pokémon: [{ p, name, set, num, pid, sub }], plus how many printings were priced.
 export function marketFor(m, dex) {
   const e = m && m.dex && m.dex[dex]; if (!e) return null;
-  return { count: e[0], opts: e.slice(1).map(o => ({ p: o[0], name: o[1], set: m.sets[o[2]] || '', num: o[3], pid: o[4], sub: o[5] || '' })) };
+  return { count: e[0], opts: e.slice(1).map(o => ({ p: o[0], name: o[1], set: m.sets[o[2]] || '', num: o[3], pid: o[4], sub: o[5] || '', listing: o[6] === 1 })) };
 }

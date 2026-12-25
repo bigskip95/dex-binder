@@ -2,8 +2,8 @@ import { APP_NAME, FIREBASE_CONFIG, OWNER_EMAIL } from './config.js';
 import { DATA } from './data.js';
 import { today, esc, clone, fmtD } from './util.js';
 import { localStore } from './store-local.js';
-import { cardsFor, thumb, large, cardDetail, cachedDetail, pool, rawPrice, variants, vLabel, defaultVariant, tcgplayerId,
-  priceChartingUrl, ebaySoldUrl, tcgplayerUrl, market, marketFor } from './cards.js';
+import { cardsFor, thumb, large, cardDetail, cachedDetail, pool, rawPrice, variants, vLabel, defaultVariant,
+  priceChartingUrl, ebaySoldUrl, tcgplayerUrl, market, marketFor, cardFinder, loadAbbrs } from './cards.js';
 import { makeMatcher } from './names.js';
 
 const $ = id => document.getElementById(id);
@@ -13,9 +13,9 @@ const view = $('view');
 // Difficulty tiers from your hardest-to-find sheet: how many packs-and-boxes sets have a card of that Pokémon.
 const TIER = [null,
   { l: 'Very hard', s: '1 set', c: '#B4232A' },
-  { l: 'Hard', s: '2 sets', c: '#D2552B' },
-  { l: 'Tough', s: '3 sets', c: '#B07A00' },
-  { l: 'Moderate', s: '4–5 sets', c: '#6F8A1A' },
+  { l: 'Hard', s: '2 sets', c: '#B4461E' },
+  { l: 'Tough', s: '3 sets', c: '#8A5F00' },
+  { l: 'Moderate', s: '4–5 sets', c: '#566B12' },
   { l: 'Findable', s: '6–9 sets', c: '#2F7D52' },
   { l: 'Easy', s: '10+ sets', c: '#2B5FAE' }];
 const GENS = [[1, 151], [152, 251], [252, 386], [387, 493], [494, 649], [650, 721], [722, 809], [810, 905], [906, 1025]];
@@ -28,11 +28,16 @@ const ALL = DATA.slots.map(([id, dex, name], i) => {
 const BY_ID = Object.fromEntries(ALL.map(s => [s.id, s]));
 function norm(s) { return String(s).toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[’'.]/g, '').replace(/[:\-]/g, ' ').replace(/\s+/g, ' ').trim(); }
 const pad4 = n => '#' + String(n).padStart(4, '0');
+// Black or white text, whichever reads better on a colored badge (WCAG contrast).
+function inkOn(hex) {
+  const v = [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16) / 255).map(c => c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
+  const L = 0.2126 * v[0] + 0.7152 * v[1] + 0.0722 * v[2];
+  return 1.05 / (L + 0.05) >= (L + 0.05) / 0.0587 ? '#fff' : '#161518';
+}
 const tcolor = s => TYPE_COLOR[s.types[0]] || '#7E8A9A';
 const setName = i => DATA.sets[i][0];
 const MATCH = makeMatcher(DATA.slots.map(([, dex, name]) => [dex, name]));
 const money = v => v == null ? '—' : '$' + (v >= 1000 ? Math.round(v).toLocaleString() : v >= 100 ? v.toFixed(0) : v.toFixed(2));
-const eur = v => v == null ? '—' : '€' + v.toFixed(2);
 function ago(t) {
   if (!t) return '';
   const d = typeof t === 'number' ? t : Date.parse(t); if (!d) return '';
@@ -46,12 +51,21 @@ const tierBadge = (s, long) => s.tier ? `<span class="diff" style="--dc:${TIER[s
 //       kv: version (normal, reverse-holofoil…), kx: its last raw price in USD, kt: when that price was checked } }
 // W: watchlist { cardId: { d: dex, nm, s: set, n: number, i: picture, v: version, p0: price when starred, t0: date, p: latest, t: checked } }
 // P: settings
+// ready: true once this account's binder has loaded. Nothing is saved before that, so a half-loaded (empty) binder can never overwrite the real one.
+// session: goes up on every sign-in or sign-out, so work started for one session can't write into the next.
+// BASE: what the server is known to have, per card / watch entry (canonical JSON). A save sends only entries that differ.
+let BASE = { cards: {}, watch: {}, settings: '' };
+// preview: the app opened from this phone's last copy while sign-in is still confirming (it can take 30 s on a weak
+// signal). Edits are kept and sent once the account's binder loads.
+let preview = false;
+let ready = false, session = 0, valBusy = false, watchBusy = false, noteEdit = null, noteT = null, viewStale = false;
 let C, W, P, M = null, tab, filt, binderPage, needMode, printOpt, sheetMode, sheetSlot, store, dirty, saveT, be, me, lastSt;
 function defaults() { return { per: 12 }; }
 function resetState() {
   C = {}; W = {}; P = defaults(); tab = 'dex'; filt = { q: '', show: 'all', tier: 0, gen: 0, sort: 'dex', limit: 150 };
   binderPage = 1; needMode = 'hard'; printOpt = { what: 'missing', from: '', to: '' };
-  sheetMode = null; sheetSlot = null; store = null; dirty = false; clearTimeout(saveT); me = null; lastSt = { pending: 0, err: null };
+  sheetMode = null; sheetSlot = null; store = null; ready = false; dirty = false; clearTimeout(saveT); BASE = { cards: {}, watch: {}, settings: '' };
+  valBusy = false; watchBusy = false; noteEdit = null; clearTimeout(noteT); me = null; lastSt = { pending: 0, err: null };
 }
 resetState();
 
@@ -69,6 +83,7 @@ function hardRank() { const m = {}; ALL.filter(s => !has(s) && s.tier).sort((a, 
 /* ---------- Saving ---------- */
 function setStatus(t, warn) { const el = $('status'); el.textContent = t; el.classList.toggle('warn', !!warn); }
 function showStatus() {
+  if (preview) { setStatus('Connecting… changes save once you\'re signed in'); return; }
   if (!store) return;
   const st = lastSt;
   if (st.err) setStatus(st.err.code === 'permission-denied' ? 'Save blocked. Check family access.' : 'Save failed: ' + (st.err.code || 'error'), true);
@@ -78,20 +93,121 @@ function showStatus() {
 }
 window.addEventListener('online', showStatus);
 window.addEventListener('offline', showStatus);
-function save() { dirty = true; setStatus('Saving…'); clearTimeout(saveT); saveT = setTimeout(flush, 600); }
-function flush() {
-  if (!store || !dirty) return;
-  dirty = false;
-  store.put(clone({ v: 3, cards: C, settings: P, watch: W }));
+function save() { if (!ready) return; dirty = true; viewStale = true; if (preview) showStatus(); else setStatus('Saving…'); clearTimeout(saveT); saveT = setTimeout(flush, 600); }
+// JSON with keys in a fixed order, so the same entry always compares equal.
+function canon(o) {
+  if (Array.isArray(o)) return '[' + o.map(canon).join(',') + ']';
+  if (o && typeof o === 'object') return '{' + Object.keys(o).sort().map(k => JSON.stringify(k) + ':' + canon(o[k])).join(',') + '}';
+  return JSON.stringify(o === undefined ? null : o);
 }
-document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') { clearTimeout(saveT); flush(); } });
+const fullDoc = () => clone({ v: 3, cards: C, settings: P, watch: W });
+function setBase() {
+  BASE = { cards: {}, watch: {}, settings: canon(P) };
+  for (const id in C) BASE.cards[id] = canon(C[id]);
+  for (const id in W) BASE.watch[id] = canon(W[id]);
+}
+function flush() {
+  if (!store || !ready || !dirty || preview) return;
+  dirty = false;
+  const patch = { cards: {}, watch: {} }; let n = 0;
+  for (const [part, map] of [['cards', C], ['watch', W]]) {
+    const b = BASE[part];
+    for (const id in map) { const j = canon(map[id]); if (b[id] !== j) { patch[part][id] = clone(map[id]); b[id] = j; n++; } }
+    for (const id in b) if (!(id in map)) { patch[part][id] = null; delete b[id]; n++; }
+  }
+  const sj = canon(P); if (sj !== BASE.settings) { patch.settings = clone(P); BASE.settings = sj; n++; }
+  if (n) { store.put({ full: fullDoc, patch }); snapLater(); }
+}
+// Changes that arrived from the server (another device). Edits made here that haven't been sent yet win;
+// everything else follows the server.
+function onRemote(d) {
+  if (!ready || !d) return;
+  let changed = false;
+  const per = P.per;
+  for (const [part, map, clean] of [['cards', C, cleanCard], ['watch', W, cleanWatch]]) {
+    const b = BASE[part], r = d[part] && typeof d[part] === 'object' ? d[part] : {};
+    for (const id of new Set([...Object.keys(map), ...Object.keys(b), ...Object.keys(r)])) {
+      const mine = id in map ? canon(map[id]) : undefined;
+      if (mine !== b[id]) continue;                      // changed here, not sent yet
+      const rv = r[id] && typeof r[id] === 'object' ? clean(r[id]) : null, rj = rv ? canon(rv) : undefined;
+      if (rj === mine) continue;
+      if (rv) { map[id] = rv; b[id] = rj; } else { delete map[id]; delete b[id]; }
+      changed = true;
+    }
+  }
+  if (canon(P) === BASE.settings && d.settings) {
+    const np = { per: d.settings.per === 9 ? 9 : 12 };
+    if (canon(np) !== BASE.settings) { P = np; BASE.settings = canon(np); changed = true; }
+  }
+  if (!changed) return;
+  snapLater();
+  if (P.per !== per) buildLayout();
+  setStatus('Updated from another device');
+  const typing = document.activeElement && /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName);
+  if ($('sheet').hidden && $('lightbox').hidden && !typing) { const y = window.scrollY; render(); window.scrollTo(0, y); }
+  else viewStale = true;
+}
+/* ---------- This phone's last copy, for opening instantly ---------- */
+const LAST = 'dex-binder:last', SNAP = uid => 'dex-binder:snap:' + uid;
+let snapT = null;
+function snapLater() { clearTimeout(snapT); snapT = setTimeout(snapNow, 1500); }
+function snapNow() {
+  clearTimeout(snapT);
+  if (!me || me.role === 'local' || preview || !ready) return;
+  try { localStorage.setItem(SNAP(me.uid), JSON.stringify(fullDoc())); localStorage.setItem(LAST, JSON.stringify({ uid: me.uid, email: me.email, name: me.name, role: me.role })); } catch (e) { /* storage full: next time */ }
+}
+function forgetSnap() { try { const l = JSON.parse(localStorage.getItem(LAST) || 'null'); localStorage.removeItem(LAST); if (l && l.uid) localStorage.removeItem(SNAP(l.uid)); } catch (e) { /* ignore */ } }
+function openPreview() {
+  try {
+    const l = JSON.parse(localStorage.getItem(LAST) || 'null'); if (!l || !l.uid) return false;
+    const d = JSON.parse(localStorage.getItem(SNAP(l.uid)) || 'null'); if (!d) return false;
+    me = { uid: l.uid, email: l.email || '', name: l.name || '', role: l.role || 'member' };
+    applyLoaded(d); ready = true; preview = true;
+    $('acctBtn').textContent = ((me.name || me.email || '·').trim().charAt(0).toUpperCase() || '·');
+    showGate(null); tab = 'dex'; M = undefined; loadMarket(); render(); showStatus();
+    return true;
+  } catch (e) { return false; }
+}
+
+// Only known fields, of the right type, so a hand-edited backup or an old entry can't break a screen.
+const str = (v, n) => typeof v === 'string' ? v.slice(0, n) : undefined;
+const numb = v => typeof v === 'number' && isFinite(v) ? v : undefined;
+function cleanCard(e) {
+  const o = {};
+  if (e.o) o.o = 1; if (e.u) o.u = 1;
+  const n = str(e.n, 200); if (n) o.n = n;
+  for (const k of ['k', 'ki', 'ks', 'kn', 'kv']) { const v = str(e[k], 300); if (v !== undefined) o[k] = v; }
+  for (const k of ['kx', 'kt']) { const v = numb(e[k]); if (v !== undefined) o[k] = v; }
+  return o;
+}
+function cleanWatch(w) {
+  const day = v => typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v) ? v : null;
+  const o = { d: Math.round(numb(w.d) || 0), nm: str(w.nm, 80) || '', s: str(w.s, 120) || '', n: str(w.n, 20) || '', i: str(w.i, 300) || '', v: str(w.v, 40) || '',
+    p0: numb(w.p0) ?? null, t0: day(w.t0) || today(), p: numb(w.p) ?? null, t: numb(w.t) || 0 };
+  if (Array.isArray(w.h)) o.h = w.h.filter(x => Array.isArray(x) && day(x[0]) && numb(x[1]) !== undefined).slice(-120).map(x => [x[0], x[1]]);
+  return o;
+}
+// Write everything now, including a note that is still waiting on its typing timer.
+function saveNow() { commitNote(); clearTimeout(saveT); flush(); }
+function commitNote() {
+  if (!noteEdit) return;
+  const { id, v } = noteEdit, c = { ...(C[id] || {}) };
+  noteEdit = null; clearTimeout(noteT);
+  if (v.trim()) c.n = v; else delete c.n;
+  if (Object.keys(c).length) C[id] = c; else delete C[id];
+  save();
+}
+// Give saves a moment to reach the server (they are also kept on the device).
+async function settle(ms) { const end = Date.now() + ms; while (lastSt.pending && navigator.onLine && Date.now() < end) await new Promise(r => setTimeout(r, 50)); }
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') { saveNow(); snapNow(); } });
 function applyLoaded(d) {
   C = {}; W = {}; P = defaults();
-  if (d && d.watch && typeof d.watch === 'object') for (const id in d.watch) W[id] = { ...d.watch[id] };
-  // Slots that aren't in the binder any more (Megas, forms, V cards from the earlier layout) are kept as-is but not shown.
-  if (d && d.cards && typeof d.cards === 'object') for (const id in d.cards) C[id] = { ...d.cards[id] };
+  if (d && d.watch && typeof d.watch === 'object') for (const id in d.watch) if (d.watch[id] && typeof d.watch[id] === 'object') W[id] = cleanWatch(d.watch[id]);
+  // Slots that aren't in the binder any more (Megas, forms, V cards from the earlier layout) are kept but not shown.
+  if (d && d.cards && typeof d.cards === 'object') for (const id in d.cards) if (d.cards[id] && typeof d.cards[id] === 'object') C[id] = cleanCard(d.cards[id]);
   if (d && d.settings && d.settings.per === 9) P.per = 9;
   buildLayout();
+  setBase();
 }
 function setHave(id, on) {
   const e = { ...(C[id] || {}) };
@@ -105,7 +221,7 @@ function stats(list) { const h = list.filter(has).length; return { h, n: list.le
 function progressCard() {
   const all = stats(ALL), miss = ALL.filter(s => !has(s));
   const byTier = [1, 2, 3, 4, 5, 6].map(t => miss.filter(s => s.tier === t).length);
-  let h = `<div class="card"><div class="prog"><div><b>${all.h}<small class="fine"> / ${all.n}</small></b><span>in your binder · ${all.pct}%</span><div class="bar"><i style="width:${all.pct}%"></i></div></div><div><b>${miss.length}</b><span>still to find</span>
+  let h = `<div class="card" id="progCard"><div class="prog"><div><b>${all.h}<small class="fine"> / ${all.n}</small></b><span>in your binder · ${all.pct}%</span><div class="bar"><i style="width:${all.pct}%"></i></div></div><div><b>${miss.length}</b><span>still to find</span>
     <div class="tierbar" aria-label="Still to find by difficulty">${byTier.map((n, i) => n ? `<i style="flex:${n};background:${TIER[i + 1].c}" title="${TIER[i + 1].l}: ${n}"></i>` : '').join('')}</div></div></div>
     <div class="tierkey">${byTier.map((n, i) => n ? `<button class="tk" data-tierf="${i + 1}"><i style="background:${TIER[i + 1].c}"></i>${TIER[i + 1].l} <b>${n}</b></button>` : '').join('')}</div>
     <details class="more"><summary>By generation</summary><div class="gens">` + GENS.map(([a, b], i) => {
@@ -190,7 +306,7 @@ function gotoSlot(id) {
 /* ---------- Need tab ---------- */
 function newestSets(s, n) {
   const l = s.sets.slice().reverse();
-  return l.slice(0, n).map(setName).join(', ') + (l.length > n ? ` +${l.length - n} more` : '');
+  return l.slice(0, n).map(i => esc(setName(i))).join(', ') + (l.length > n ? ` +${l.length - n} more` : '');
 }
 function renderNeed() {
   const miss = ALL.filter(s => !has(s));
@@ -206,7 +322,7 @@ function renderNeed() {
       const T = TIER[t];
       h += `<details class="tiergrp"${t && t <= 3 ? ' open' : ''}><summary><span class="dot" style="background:${T ? T.c : 'var(--mute)'}"></span><b>${T ? T.l : 'Not rated'}</b><span class="fine">${T ? T.s : ''}</span><span class="cnt">${list.length}</span></summary><ul class="list">`;
       list.forEach(s => {
-        h += `<li class="hrow" data-id="${s.id}"><button class="main" data-act="open"><span class="nm"><span class="num">${pad4(s.dex)}</span> ${esc(s.name)}</span><span class="sub">${s.sets.length ? (t && t <= 3 ? s.sets.map(setName).join(', ') : 'Newest: ' + newestSets(s, 3)) : 'No set data'}${DATA.art[s.dex] ? ' · <span class="art">art card</span>' : ''}</span></button><span class="pos">${posText(s)}</span></li>`;
+        h += `<li class="hrow" data-id="${s.id}"><button class="main" data-act="open"><span class="nm"><span class="num">${pad4(s.dex)}</span> ${esc(s.name)}</span><span class="sub">${s.sets.length ? (t && t <= 3 ? s.sets.map(i => esc(setName(i))).join(', ') : 'Newest: ' + newestSets(s, 3)) : 'No set data'}${DATA.art[s.dex] ? ' · <span class="art">art card</span>' : ''}</span></button><span class="pos">${posText(s)}</span></li>`;
       });
       h += `</ul></details>`;
     });
@@ -263,20 +379,20 @@ function showList(miss) {
   const note = marketNote();
   if (note) return `<div class="card">${note}</div>`;
   const list = miss.slice().sort((a, b) => (a.tier || 9) - (b.tier || 9) || a.rank - b.rank);
-  let h = `<div class="card"><p class="fine" style="margin:0 0 8px">For a card show or a shop. Each row is the cheapest raw copy (TCGplayer market price, near mint), so you know a fair price at a glance. Works offline once it has loaded.</p>
+  let h = `<div class="card"><p class="fine" style="margin:0 0 8px">For a card show or a shop. Each row is the cheapest raw copy (TCGplayer market price, near mint), so you know a fair price at a glance. * means no recent sales, so it's the lowest listing instead. Works offline once it has loaded.</p>
     <input type="search" id="showQ" placeholder="Find a Pokémon: name or number" autocomplete="off" aria-label="Find a Pokémon" style="width:100%"></div><ul class="list" id="showList">`;
   list.forEach(s => {
     const m = marketFor(M, s.dex), o = m && m.opts[0];
     const more = m ? m.opts.slice(1).map(x => `${money(x.p)} ${esc(x.set)} ${esc(x.num)}`).join(' · ') : '';
     h += `<li class="srow" data-id="${s.id}" data-k="${esc(s.key)} ${s.dex}"><button class="main" data-act="open"><span class="nm"><span class="num">${pad4(s.dex)}</span> ${esc(s.name)} ${s.tier ? tierBadge(s) : ''}</span>
-      <span class="sub">${o ? `<b>${esc(o.name)}</b> · ${esc(o.set)} ${esc(o.num)}` : 'No recent sales'}</span>${more ? `<span class="sub fine">Also ${more}${m.count > 3 ? ` · ${m.count} printings in all` : ''}</span>` : ''}</button>
-      <span class="spr">${o ? money(o.p) : '—'}</span></li>`;
+      <span class="sub">${o ? `<b>${esc(o.name)}</b> · ${esc(o.set)} ${esc(o.num)}` : 'No recent sales'}</span>${more ? `<span class="sub fine">Also ${more}${m.count > 3 ? ` · ${esc(m.count)} printings in all` : ''}</span>` : ''}</button>
+      <span class="spr">${o ? money(o.p) + (o.listing ? '<span class="fine" title="Lowest listing: no recent sales">*</span>' : '') : '—'}</span></li>`;
   });
   return h + `</ul><p class="empty center" id="showNone" hidden>No match.</p>`;
 }
 
 /* ---------- Value tab: binder value, cards to pick, upgrade targets, watchlist ---------- */
-let valLimit = 30, valBusy = false;
+let valLimit = 30;
 const STALE = 24 * 3600000;
 function valueStats() {
   const owned = ALL.filter(has), picked = owned.filter(s => C[s.id].k);
@@ -306,7 +422,7 @@ function renderValue() {
       const s = ALL.find(x => x.dex === w.d);
       const ch = w.p != null && w.p0 ? Math.round(100 * (w.p - w.p0) / w.p0) : null;
       const chg = ch == null ? '' : ch > 0 ? `<span class="up">▲ ${ch}%</span>` : ch < 0 ? `<span class="down">▼ ${Math.abs(ch)}%</span>` : '<span class="fine">no change</span>';
-      return `<li class="vrow" data-id="${s ? s.id : ''}"><button class="main" data-act="${s ? 'open' : ''}">${w.i ? `<img src="${esc(w.i)}/low.webp" alt="" loading="lazy" crossorigin="anonymous">` : '<span class="noimg"></span>'}<span class="tx"><span class="nm">${esc(w.nm)}</span><span class="sub">${esc(w.s)} ${esc(w.n)}${w.v ? ' · ' + esc(vLabel(w.v)) : ''}</span><span class="sub">${w.p0 != null ? 'Was ' + money(w.p0) + ' on ' + esc(fmtD(w.t0)) : 'Watching since ' + esc(fmtD(w.t0))} ${chg}</span></span></button><span class="spr">${money(w.p)}<button class="x" data-act="unwatch" data-cid="${esc(id)}" aria-label="Stop watching ${esc(w.nm)}">×</button></span></li>`;
+      return `<li class="vrow" data-id="${s ? s.id : ''}"><button class="main" data-act="${s ? 'open' : ''}">${w.i ? `<img src="${esc(w.i)}/low.webp" alt="" loading="lazy" crossorigin="anonymous">` : '<span class="noimg"></span>'}<span class="tx"><span class="nm">${esc(w.nm)}</span><span class="sub">${esc(w.s)} ${esc(w.n)}${w.v ? ' · ' + esc(vLabel(w.v)) : ''}</span><span class="sub">${w.p0 != null ? 'Was ' + money(w.p0) + ' on ' + esc(fmtD(w.t0)) : 'Watching since ' + esc(fmtD(w.t0))} ${chg}${Array.isArray(w.h) && change(w.h, 7) != null ? ' · 7 days ' + arrowPct(change(w.h, 7)) : ''}</span></span></button><span class="spr">${money(w.p)}<button class="x" data-act="unwatch" data-cid="${esc(id)}" aria-label="Stop watching ${esc(w.nm)}">×</button></span></li>`;
     }).join('') + `</ul>`;
   }
   // Upgrade targets
@@ -319,45 +435,48 @@ function renderValue() {
   h += `<h3 class="vh">Pick your cards <span class="fine">(${todo.length} left)</span></h3>`;
   if (!todo.length) h += `<p class="fine">${v.owned.length ? 'Every card you own is picked. Nice.' : 'Mark cards as owned first.'}</p>`;
   else {
-    h += `<p class="fine" style="margin:0 0 6px">Tap one, find your card under Cards, then choose <b>This is my card</b>. It shows in your binder and counts toward the value.</p>`;
-    h += `<ul class="list">${todo.slice(0, valLimit).map(s => thumbRow(s, '<span class="fine">Pick ›</span>', posText(s))).join('')}</ul>`;
+    h += `<p class="fine" style="margin:0 0 6px">Tap one and type the number on your card, like <b>002/132</b>, then choose <b>This is my card</b>. It shows in your binder and counts toward the value.</p>`;
+    h += `<ul class="list" data-pick="1">${todo.slice(0, valLimit).map(s => thumbRow(s, '<span class="fine">Pick ›</span>', posText(s))).join('')}</ul>`;
     if (todo.length > valLimit) h += `<button class="btn more-btn" data-act="morepick">Show ${Math.min(100, todo.length - valLimit)} more</button>`;
   }
   view.innerHTML = h;
   refreshWatch();
 }
-let watchBusy = false;
-async function refreshWatch(force) {
-  const ids = Object.keys(W).filter(id => force || !W[id].t || Date.now() - W[id].t > 12 * 3600000);
+async function refreshWatch() {
+  const ids = Object.keys(W).filter(id => !W[id].t || Date.now() - W[id].t > 12 * 3600000);
   if (!ids.length || watchBusy) return;
-  watchBusy = true; let changed = false;
+  watchBusy = true; let changed = false; const my = session;
   await pool(ids, 3, async id => {
-    const d = await cardDetail(id); const p = rawPrice(d, W[id] && W[id].v);
-    if (W[id] && !d.stale) { W[id] = { ...W[id], p, t: Date.now() }; if (W[id].p0 == null && p != null) W[id].p0 = p; changed = true; }
+    const d = await cardDetail(id); if (my !== session) return;
+    const p = rawPrice(d, W[id] && W[id].v);
+    if (W[id] && !d.stale) { W[id] = { ...W[id], p, t: Date.now() }; if (W[id].p0 == null && p != null) W[id].p0 = p; recordHist(id, p); changed = true; }
   });
+  if (my !== session) return;
   watchBusy = false;
   if (changed) { save(); if (tab === 'value' && $('sheet').hidden) renderValue(); }
 }
 async function refreshValues() {
   const { stale } = valueStats(); if (!stale.length || valBusy) return;
-  valBusy = true; let done = 0, fail = 0;
+  valBusy = true; let ok = 0, fail = 0; const my = session;
   const btn = view.querySelector('[data-act=refreshval]'); if (btn) btn.disabled = true;
   const msg = t => { const m = $('valMsg'); if (m) m.textContent = t; };
   msg(`Updating 0 of ${stale.length}…`);
   await pool(stale, 3, async s => {
+    if (my !== session) return;
     const c = C[s.id]; if (!c || !c.k) return;
     try {
-      const d = await cardDetail(c.k);
-      if (d.stale) { fail++; return; }
+      const d = await cardDetail(c.k); if (my !== session) return;
+      if (d.stale) throw new Error('offline');
       const p = rawPrice(d, c.kv), e = { ...C[s.id], kt: Date.now() };
       if (p != null) e.kx = p; else delete e.kx;
-      C[s.id] = e;
+      C[s.id] = e; ok++;
     } catch (err) { fail++; }
-    done++; msg(`Updating ${done} of ${stale.length}…`);
-    if (done % 25 === 0) save();
+    msg(`Updating ${ok + fail} of ${stale.length}…`);
+    if ((ok + fail) % 25 === 0) save();
   });
+  if (my !== session) return;
   valBusy = false; save();
-  if (tab === 'value') { renderValue(); msg(fail ? `Updated ${done - fail}. ${fail} couldn't be reached${navigator.onLine ? '; try again later' : ' (offline)'}.` : `Updated ${done} price${done === 1 ? '' : 's'}.`); }
+  if (tab === 'value') { renderValue(); msg(fail ? `Updated ${ok}. ${fail} couldn't be reached${navigator.onLine ? '; try again later' : ' (offline)'}.` : `Updated ${ok} price${ok === 1 ? '' : 's'}.`); }
 }
 
 /* ---------- Print tab ---------- */
@@ -376,29 +495,54 @@ function placeholder(s) {
     <div class="ft"><span>Page ${p.page}</span><span>Pocket ${p.pocket}</span></div></div>`;
 }
 function renderPrint() {
-  const list = printList(), sheets = Math.ceil(list.length / 9);
   const opt = (v, l) => `<button class="chip" data-pw="${v}" aria-pressed="${printOpt.what === v}">${l}</button>`;
   let h = `<div class="card"><h2>Placeholder cards</h2><p class="fine" style="margin:2px 0 10px">Card-sized (2.5 × 3.5 in) with the number, name, type and binder position. Nine to a letter page with cut lines. Print at 100% scale ("Actual size").</p>
     <div class="chips" role="group" aria-label="What to print">${opt('missing', 'All missing')}${opt('missingPages', 'Missing on pages…')}${opt('pages', 'All on pages…')}${opt('all', 'Every slot')}</div>`;
   if (printOpt.what === 'pages' || printOpt.what === 'missingPages') h += `<div class="row" style="margin-top:10px;align-items:flex-end"><label class="f">From page<input type="number" id="pFrom" inputmode="numeric" min="1" max="${pages()}" value="${esc(printOpt.from || 1)}" style="width:100px"></label><label class="f">To page<input type="number" id="pTo" inputmode="numeric" min="1" max="${pages()}" value="${esc(printOpt.to || printOpt.from || 1)}" style="width:100px"></label></div>`;
-  h += `<p style="margin:12px 0 0"><b>${list.length}</b> card${list.length === 1 ? '' : 's'} · ${sheets} sheet${sheets === 1 ? '' : 's'} of paper</p>
-    <button class="btn pri big" data-act="print" style="width:100%;margin-top:10px"${list.length ? '' : ' disabled'}>Print placeholders</button>
-    <p class="fine" style="margin:8px 0 0">Easiest from a computer. On iPhone, use Share › Print, or save as PDF and print later.</p></div>`;
-  if (list.length) h += `<div class="card"><h3>Preview</h3><div class="ph-preview">${list.slice(0, 6).map(placeholder).join('')}</div></div>`;
-  view.innerHTML = h;
+  view.innerHTML = h + `<div id="printSum"></div></div><div id="printPrev"></div>`;
+  paintPrint();
 }
-function doPrint() {
-  const list = printList(); if (!list.length) return;
+// The parts that depend on the page range, redrawn on their own so typing a range never replaces the box you're typing in.
+function paintPrint() {
+  const list = printList(), sheets = Math.ceil(list.length / 9);
+  $('printSum').innerHTML = `<p style="margin:12px 0 0"><b>${list.length}</b> card${list.length === 1 ? '' : 's'} · ${sheets} sheet${sheets === 1 ? '' : 's'} of paper</p>
+    <button class="btn pri big" data-act="print" style="width:100%;margin-top:10px"${list.length ? '' : ' disabled'}>Print placeholders</button>
+    <p class="fine" style="margin:8px 0 0">Easiest from a computer. On iPhone, use Share › Print, or save as PDF and print later.</p>`;
+  $('printPrev').innerHTML = list.length ? `<div class="card"><h3>Preview</h3><div class="ph-preview">${list.slice(0, 6).map(placeholder).join('')}</div></div>` : '';
+}
+function fillPrint() {
+  const list = printList();
   let h = '';
   for (let i = 0; i < list.length; i += 9) h += `<div class="psheet">${list.slice(i, i + 9).map(placeholder).join('')}</div>`;
   $('printArea').innerHTML = h;
-  setTimeout(() => { window.print(); }, 50);
 }
+function doPrint() { if (!printList().length) return; fillPrint(); setTimeout(() => { window.print(); }, 50); }
+// Printing from the browser's own menu on the Print tab gives the same sheets as the button (it used to come out blank).
+window.addEventListener('beforeprint', () => { if (tab === 'print' && !$('printArea').innerHTML) fillPrint(); });
 window.addEventListener('afterprint', () => { $('printArea').innerHTML = ''; });
 
 /* ---------- Detail, quick add and settings sheet ---------- */
-function openSheet(mode, id) { picAll = false; picSort = 'new'; sheetMode = mode; sheetSlot = id || null; $('sheet').hidden = false; renderSheet(); $('sheetClose').focus(); }
-function closeSheet() { $('sheet').hidden = true; sheetMode = null; sheetSlot = null; if (!$('gate').innerHTML) $('acctBtn').focus(); }
+let opener = null, openerId = '';
+function openSheet(mode, id, from) {
+  opener = from || null; openerId = id || '';
+  picAll = false; picSort = 'new'; picQ = '';
+  sheetMode = mode; sheetSlot = id || null;
+  $('sheet').hidden = false; setInert(); renderSheet();
+  if (mode !== 'quick') $('sheetClose').focus();   // Quick add puts the cursor in its number box itself
+}
+function closeSheet() { $('sheet').hidden = true; sheetMode = null; sheetSlot = null; setInert(); }
+// Screen readers and the keyboard stay inside whatever is open on top: the card close-up, else the sheet.
+function setInert() {
+  const lb = !$('lightbox').hidden, sh = !$('sheet').hidden;
+  document.querySelector('.wrap').inert = lb || sh; document.querySelector('.tabs').inert = lb || sh; $('sheet').inert = lb;
+}
+// Close and go back to the same place: redraw the page behind only if something changed, and put focus back without scrolling.
+function dismissSheet() {
+  commitNote(); closeSheet();
+  if (viewStale) render();
+  const el = opener && opener.isConnected ? opener : (openerId && view.querySelector(`[data-act=open][data-id="${openerId}"], [data-id="${openerId}"] [data-act=open]`)) || $('acctBtn');
+  el.focus({ preventScroll: true });
+}
 function renderSheet() {
   if (sheetMode === 'slot') renderSlot();
   else if (sheetMode === 'quick') renderQuick();
@@ -410,10 +554,11 @@ function searchLinks(s) {
   return `<div class="links"><a class="btn sm" href="https://www.tcgplayer.com/search/pokemon/product?q=${encodeURIComponent(nm)}" target="_blank" rel="noopener">TCGplayer</a><a class="btn sm" href="https://www.ebay.com/sch/i.html?_nkw=${q}" target="_blank" rel="noopener">eBay</a><a class="btn sm" href="https://www.pricecharting.com/search-products?type=prices&q=${q}" target="_blank" rel="noopener">PriceCharting</a></div>`;
 }
 function renderSlot() {
+  commitNote();   // so a redraw never puts back the old note
   const s = BY_ID[sheetSlot]; if (!s || !POS[s.id]) { closeSheet(); return; }
   const c = C[s.id] || {}, p = POS[s.id], idx = s.order;
   let h = `<p class="fine" style="margin:0">${pad4(s.dex)} · Gen ${s.gen}</p><h2>${esc(s.name)}</h2>
-    <div class="typeline">${s.types.map(t => `<span class="tp" style="--tc:${TYPE_COLOR[t] || '#7E8A9A'}">${t}</span>`).join('')}</div>
+    <div class="typeline">${s.types.map(t => { const c = TYPE_COLOR[t] || '#7E8A9A'; return `<span class="tp" style="--tc:${c};--tt:${inkOn(c)}">${t}</span>`; }).join('')}</div>
     <p style="margin:6px 0 8px">Binder <b>page ${p.page}</b>, <b>pocket ${p.pocket}</b> (row ${Math.ceil(p.pocket / 3)}, ${['left', 'middle', 'right'][(p.pocket - 1) % 3]}) <button class="link" data-act="goto" style="padding:0 0 0 6px">Show in binder</button></p>`;
   if (s.tier) {
     const r = !has(s) ? hardRank()[s.id] : null;
@@ -430,25 +575,29 @@ function renderSlot() {
     h += Object.keys(byEra).map(Number).sort((a, b) => b - a).map(e => `<p class="setlist"><span class="fine">${esc(DATA.eras[e])}</span><br>${byEra[e].slice().reverse().map(esc).join(' · ')}</p>`).join('');
     if (!s.allEras) h += `<p class="fine">Sword & Shield era onward (from your checklist notes). Older sets aren't listed for Pokémon you already have.</p>`;
   } else h += `<p class="fine">No set data.</p>`;
-  h += `<h3 style="margin-top:16px">Cards</h3><p class="mkt" id="mktLine"></p><div id="cardPics" data-dex="${s.dex}"><p class="fine">Loading card pictures…</p></div>`;
+  h += `<h3 style="margin-top:16px">Cards</h3><p class="mkt" id="mktLine"></p>
+    <input type="search" id="cardQ" class="cardq" placeholder="Find your card: 002/132, MEG 134, Mega Evolution" value="${esc(picQ)}" enterkeyhint="search" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" aria-label="Find your card by number or set">
+    <div id="cardPics" data-dex="${s.dex}"><p class="fine">Loading card pictures…</p></div>`;
   const art = DATA.art[s.dex];
   if (art) h += `<h3 style="margin-top:16px">Full art and illustration cards</h3><ul class="artlist">${art.map(a => `<li>${esc(a)}</li>`).join('')}</ul>`;
   h += `<h3 style="margin-top:16px">Shop for one</h3>${searchLinks(s)}`;
   h += `<div class="row sp" style="margin-top:18px"><button class="btn" data-act="step" data-d="-1"${idx <= 0 ? ' disabled' : ''}>‹ Previous</button><button class="btn" data-act="step" data-d="1"${idx >= ALL.length - 1 ? ' disabled' : ''}>Next ›</button></div>`;
   $('sheetBody').innerHTML = h;
   paintMarketLine();
+  (picCache[s.dex] || []).forEach(c => { if (PRICE[c.id] === null) delete PRICE[c.id]; });   // try failed prices again
   loadPics(s);
 }
 
 /* ---------- Card pictures and live prices ---------- */
 const SET_POS = Object.fromEntries(DATA.sets.map(([n], i) => [norm(n), i]));
-let picCache = {}, picAll = false, picSort = 'new';
-const PRICE = {};   // TCGdex card id -> price record (or null if it has none)
-const ownerOf = id => { for (const k in C) if (C[k].k === id) return k; return null; };
+let picCache = {}, picAll = false, picSort = 'new', picQ = '';
+const abbrTried = {};
+const PRICE = {};   // TCGdex card id -> price record (null: couldn't be loaded; tried again next time the Pokémon is opened)
 function priceText(id) {
   const d = PRICE[id];
   if (d === undefined) return '<span class="fine">…</span>';
-  const p = d ? rawPrice(d) : null;
+  if (d === null) return '<span class="fine">couldn\'t load</span>';
+  const p = rawPrice(d);
   return p == null ? '<span class="fine">no price</span>' : money(p) + (variants(d).length > 1 ? '<span class="fine">+</span>' : '');
 }
 function picHTML(s, c) {
@@ -456,16 +605,19 @@ function picHTML(s, c) {
   return `<button class="pic" data-act="zoom" data-cid="${esc(c.id)}" aria-label="${esc(c.name)}, ${esc(c.setName)} ${esc(c.num)}${mine ? ', your card' : ''}"><span class="pw">${c.img ? `<img src="${esc(thumb(c))}" alt="" loading="lazy" decoding="async" crossorigin="anonymous">` : '<span class="noimg">No picture</span>'}${mine ? '<span class="tag mine">Mine</span>' : ''}${W[c.id] ? '<span class="tag star" aria-label="Watching">★</span>' : ''}</span><span class="cap"><b>${esc(c.setName)}</b> · ${esc(c.num)}</span><span class="pr" data-cid="${esc(c.id)}">${priceText(c.id)}</span></button>`;
 }
 function paintPrice(id) { view.ownerDocument.querySelectorAll(`.pr[data-cid="${CSS.escape(id)}"]`).forEach(el => { el.innerHTML = priceText(id); }); }
-async function priceAll(list, onStep) {
+// wanted(): false once you've moved on to another Pokémon, so its leftover lookups are skipped.
+async function priceAll(list, wanted, onStep) {
   const need = list.filter(c => PRICE[c.id] === undefined || (PRICE[c.id] && Date.now() - PRICE[c.id].at > 12 * 3600000));
   let done = 0;
   await pool(need, 4, async c => {
+    if (!wanted()) return;
     try { PRICE[c.id] = await cardDetail(c.id); } catch (e) { if (PRICE[c.id] === undefined) PRICE[c.id] = null; }
     done++; paintPrice(c.id); if (onStep) onStep(done, need.length);
   });
 }
 async function loadPics(s) {
   const box = () => { const el = $('cardPics'); return el && +el.dataset.dex === s.dex ? el : null; };
+  const wanted = () => sheetSlot === s.id;
   let list = picCache[s.dex];
   if (!list) {
     try { list = await cardsFor(s.dex, s.name, n => (n && SET_POS[norm(n)] !== undefined) ? SET_POS[norm(n)] : -1, n => MATCH(n).includes(s.dex)); picCache[s.dex] = list; }
@@ -480,27 +632,32 @@ async function loadPics(s) {
     const missing = list.filter(c => PRICE[c.id] === undefined).length;
     if (missing) {
       el.innerHTML = sortChips + `<p class="fine">Checking prices for ${list.length} cards… <span id="picProg">0</span> of ${missing}</p>`;
-      await priceAll(list, (n) => { const pg = $('picProg'); if (pg) pg.textContent = n; });
+      await priceAll(list, wanted, (n) => { const pg = $('picProg'); if (pg) pg.textContent = n; });
       el = box(); if (!el) return;
     }
     const val = c => { const p = PRICE[c.id] ? rawPrice(PRICE[c.id]) : null; return p == null ? (picSort === 'low' ? Infinity : -Infinity) : p; };
     order = list.slice().sort((a, b) => picSort === 'low' ? val(a) - val(b) : val(b) - val(a));
   }
-  const shown = picAll ? order : order.slice(0, 12);
-  el.innerHTML = sortChips + `<p class="fine" style="margin:0 0 8px">${list.length} card${list.length === 1 ? '' : 's'}${picSort === 'new' ? ', newest first' : picSort === 'low' ? ', cheapest first' : ', priciest first'}. Raw TCGplayer market price under each (+ means other versions too). Tap one for prices and links.</p><div class="pics">` +
+  const find = cardFinder(picQ, s.name.split(/[\s.:\-()]+/).filter(Boolean));
+  if (find) order = order.filter(find);
+  const shown = picAll || find ? order : order.slice(0, 12);
+  const note = !find ? `${list.length} card${list.length === 1 ? '' : 's'}${picSort === 'new' ? ', newest first' : picSort === 'low' ? ', cheapest first' : ', priciest first'}. Raw TCGplayer market price under each (+ means other versions too). Tap one for prices and links.`
+    : order.length ? `<b>${order.length} match${order.length === 1 ? '' : 'es'}</b> for “${esc(picQ.trim())}”. ${order.length === 1 ? 'Press Search to open it.' : ''} <button class="link" data-act="clearq" style="padding:0">Show all ${list.length}</button>`
+    : `No card matches “${esc(picQ.trim())}”. Try just the number (like 002), the set code printed on the card (like MEG) or part of the set name. <button class="link" data-act="clearq" style="padding:0">Show all ${list.length}</button>`;
+  el.innerHTML = sortChips + `<p class="fine" style="margin:0 0 8px">${note}</p><div class="pics">` +
     shown.map(c => picHTML(s, c)).join('') + `</div>` + (order.length > shown.length ? `<button class="btn more-btn" data-act="allpics">Show all ${order.length}</button>` : '');
-  priceAll(shown);
+  priceAll(shown, wanted);
 }
 function mineBlock(s) {
   const c = C[s.id] || {};
   if (c.k) return `<div class="mycard">${c.ki ? `<img src="${esc(c.ki)}/low.webp" alt="" crossorigin="anonymous">` : ''}<div><span class="fine">Your card</span><br><b>${esc(c.ks || '')} ${esc(c.kn || '')}</b>${c.kv ? ' · ' + esc(vLabel(c.kv)) : ''}<br>${c.kx ? `<b>${money(c.kx)}</b> <span class="fine">raw · checked ${esc(ago(c.kt))}</span>` : '<span class="fine">No price yet</span>'}</div></div>`;
-  if (has(s)) return `<p class="fine hint">Tap your card under <b>Cards</b> below, then <b>This is my card</b>. Its picture goes in your binder and its value is tracked.</p>`;
+  if (has(s)) return `<p class="fine hint">Which one do you have? Type its number under <b>Cards</b> below (like 002/132), tap it, then <b>This is my card</b>. Its picture goes in your binder and its value is tracked.</p>`;
   return '';
 }
 function paintMarketLine() {
   const el = $('mktLine'), s = BY_ID[sheetSlot]; if (!el || !s) return;
   const m = M && marketFor(M, s.dex);
-  el.innerHTML = m && m.opts.length ? `Cheapest raw copy: <b>${money(m.opts[0].p)}</b> · ${esc(m.opts[0].set)} ${esc(m.opts[0].num)} <span class="fine">(${m.count} printing${m.count === 1 ? '' : 's'} on TCGplayer, prices from ${esc(ago(M.updated))})</span>` : '';
+  el.innerHTML = m && m.opts.length ? `Cheapest raw copy: <b>${money(m.opts[0].p)}</b> · ${esc(m.opts[0].set)} ${esc(m.opts[0].num)} <span class="fine">(${esc(m.count)} printing${m.count === 1 ? '' : 's'} on TCGplayer, prices from ${esc(ago(M.updated))})</span>` : '';
 }
 
 /* ---------- Card close-up: prices, "This is my card", watch, links ---------- */
@@ -508,20 +665,36 @@ let LB = null;   // { c, d, v, sid, err }
 async function zoom(c) {
   const sid = sheetSlot, e = C[sid] || {};
   LB = { c, d: PRICE[c.id] || cachedDetail(c.id) || null, v: e.k === c.id ? e.kv : (W[c.id] ? W[c.id].v : null), sid, err: false };
-  paintLB(); $('lightbox').hidden = false;
+  paintLB(); $('lightbox').hidden = false; setInert();
   const f = $('lightbox').querySelector('[data-act=lbclose]'); if (f) f.focus();
   if (!LB.d || LB.d.stale || Date.now() - LB.d.at > 12 * 3600000) {
-    try { const d = await cardDetail(c.id); PRICE[c.id] = d; paintPrice(c.id); if (LB && LB.c.id === c.id) { LB.d = d; paintLB(); } }
+    try {
+      const d = await cardDetail(c.id); PRICE[c.id] = d; paintPrice(c.id);
+      if (W[c.id] && !d.stale) { const p = rawPrice(d, W[c.id].v); W[c.id] = { ...W[c.id], p, t: d.at }; recordHist(c.id, p); save(); }
+      if (LB && LB.c.id === c.id) { LB.d = d; paintLB(); }
+    }
     catch (err) { if (LB && LB.c.id === c.id) { LB.err = true; paintLB(); } }
   }
 }
-function trendLine(cm) {
-  if (!cm) return '';
-  const a7 = cm.a7 || cm.ha7, a30 = cm.a30 || cm.ha30, tr = cm.tr || cm.htr;
-  if (!a7 && !tr) return '';
-  const pct = a7 && a30 ? Math.round(100 * (a7 - a30) / a30) : null;
-  const arrow = pct == null ? '' : pct > 2 ? `<span class="up">▲ ${pct}%</span>` : pct < -2 ? `<span class="down">▼ ${Math.abs(pct)}%</span>` : '<span class="fine">flat</span>';
-  return `<p class="trend">Cardmarket (Europe): trend ${eur(tr)} · last 7 days ${eur(a7)} · last 30 days ${eur(a30)} ${pct == null ? '' : '· week vs month ' + arrow}</p>`;
+/* ---------- US price trend, from the prices this app has seen for a watched card ---------- */
+// TCGplayer gives no price history, so a watched card keeps one price a day (W[id].h = [[YYYY-MM-DD, price], …], 120 days).
+function recordHist(id, p) {
+  const w = W[id]; if (!w || p == null) return;
+  const d = today(), h = Array.isArray(w.h) ? w.h.slice() : [];
+  if (h.length && h[h.length - 1][0] === d) h[h.length - 1] = [d, p]; else h.push([d, p]);
+  W[id] = { ...w, h: h.slice(-120) };
+}
+const daysAgo = n => { const t = new Date(); t.setDate(t.getDate() - n); return t.toISOString().slice(0, 10); };
+function change(h, days) {
+  const cut = daysAgo(days), past = h.filter(x => x[0] <= cut).pop(), now = h[h.length - 1];
+  return past && now && past[1] ? Math.round(100 * (now[1] - past[1]) / past[1]) : null;
+}
+const arrowPct = p => p == null ? '' : p > 2 ? `<span class="up">▲ ${p}%</span>` : p < -2 ? `<span class="down">▼ ${Math.abs(p)}%</span>` : '<span class="fine">flat</span>';
+function trendLine(id) {
+  const w = W[id]; if (!w) return '';
+  const h = Array.isArray(w.h) ? w.h : [], w7 = change(h, 7), w30 = change(h, 30);
+  if (w7 == null && w30 == null) return `<p class="trend fine">US price trend: builds up while you watch this card (${h.length} day${h.length === 1 ? '' : 's'} so far; the 7-day change shows after a week).</p>`;
+  return `<p class="trend">US price trend${w.v ? ' (' + esc(vLabel(w.v)) + ')' : ''}: last 7 days ${w7 == null ? '—' : arrowPct(w7)}${w30 == null ? '' : ' · last 30 days ' + arrowPct(w30)}</p>`;
 }
 function paintLB() {
   if (!LB) return;
@@ -529,14 +702,14 @@ function paintLB() {
   const vs = variants(d), v = LB.v && vs.includes(LB.v) ? LB.v : defaultVariant(d);
   let pr;
   if (!d) pr = `<p class="fine">${LB.err ? 'Couldn\'t load prices' + (navigator.onLine ? '.' : ' (you\'re offline).') : 'Loading prices…'}</p>`;
-  else if (!vs.length && !trendLine(d.cm)) pr = `<p class="fine">No sales data for this card yet.</p>`;
+  else if (!vs.length) pr = `<p class="fine">No US sales data for this card yet.</p>` + trendLine(c.id);
   else {
-    pr = vs.length ? `<table class="ptab"><thead><tr><th>Version</th><th>Market</th><th>Lowest listed</th></tr></thead><tbody>${vs.map(k => `<tr${k === v && vs.length > 1 ? ' class="sel"' : ''}><td>${vs.length > 1 ? `<button class="link" data-lbv="${esc(k)}" aria-pressed="${k === v}">${esc(vLabel(k))}</button>` : esc(vLabel(k))}</td><td><b>${money(d.tp[k].m)}</b></td><td>${money(d.tp[k].l)}</td></tr>`).join('')}</tbody></table>
-      <p class="fine" style="margin:4px 0 0">TCGplayer market price = what it has recently sold for, raw, near mint. ${d.tpAt ? 'Updated ' + esc(ago(d.tpAt)) + '.' : ''}${d.stale ? ' (Saved copy, you\'re offline.)' : ''}${vs.length > 1 ? ' Tap a version to choose yours.' : ''}</p>` : '';
-    pr += trendLine(d.cm);
+    pr = `<table class="ptab"><thead><tr><th>Version</th><th>Sold</th><th>Low</th><th>Mid</th></tr></thead><tbody>${vs.map(k => `<tr${k === v && vs.length > 1 ? ' class="sel"' : ''}><td>${vs.length > 1 ? `<button class="link" data-lbv="${esc(k)}" aria-pressed="${k === v}">${esc(vLabel(k))}</button>` : esc(vLabel(k))}</td><td><b>${money(d.tp[k].m)}</b></td><td>${money(d.tp[k].l)}</td><td>${money(d.tp[k].mid)}</td></tr>`).join('')}</tbody></table>
+      <p class="fine" style="margin:4px 0 0">US prices from TCGplayer, raw near mint. <b>Sold</b> is the market price from recent sales; <b>Low</b> and <b>Mid</b> are current listings. ${d.tpAt ? 'Updated ' + esc(ago(d.tpAt)) + '.' : ''}${d.stale ? ' (Saved copy, you\'re offline.)' : ''}${vs.length > 1 ? ' Tap a version to choose yours.' : ''}</p>`;
+    pr += trendLine(c.id);
   }
   const lb = $('lightbox');
-  lb.innerHTML = `<button class="lbx" data-act="lbclose" aria-label="Close">×</button><div class="lbin"><img src="${esc(large(c))}" alt="${esc(c.name)}, ${esc(c.setName)} ${esc(c.num)}" crossorigin="anonymous"><p class="lbt"><b>${esc(c.name)}</b><br>${esc((d && d.setName) || c.setName)} · #${esc(c.num)}${d && d.official ? '/' + d.official : ''}${d && d.rarity ? ' · ' + esc(d.rarity) : ''}</p>
+  lb.innerHTML = `<button class="lbx" data-act="lbclose" aria-label="Close">×</button><div class="lbin"><img src="${esc(large(c))}" alt="${esc(c.name)}, ${esc(c.setName)} ${esc(c.num)}" crossorigin="anonymous"><p class="lbt"><b>${esc(c.name)}</b><br>${esc((d && d.setName) || c.setName)} · #${esc(c.num)}${d && d.official ? '/' + esc(d.official) : ''}${d && d.rarity ? ' · ' + esc(d.rarity) : ''}</p>
     <div class="lbbox">${pr}
     <div class="row" style="margin-top:10px">${sid ? `<button class="btn ${mine ? '' : 'pri'}" data-act="lbmine" aria-pressed="${mine}">${mine ? '✓ Your card · Unpick' : 'This is my card'}</button>` : ''}<button class="btn" data-act="lbwatch" aria-pressed="${watching}">${watching ? '★ Watching' : '☆ Watch price'}</button></div>
     <div class="msg ok" id="lbMsg"></div>
@@ -549,7 +722,7 @@ function setMine() {
   if (e.k === c.id) { ['k', 'ki', 'ks', 'kn', 'kv', 'kx', 'kt'].forEach(k => delete e[k]); lbMsg('Unpicked. ' + s.name + ' is still marked as owned.'); }
   else {
     const was = !!e.o;
-    Object.assign(e, { o: 1, k: c.id, ki: c.img || '', ks: (d && d.setName) || c.setName, kn: c.num, kv: v || '', kx: rawPrice(d, v), kt: Date.now() });
+    Object.assign(e, { o: 1, k: c.id, ki: c.img || '', ks: (d && d.setName) || c.setName, kn: c.num, kv: v || '', kx: rawPrice(d, v), kt: d ? d.at : 0 });   // kt 0: never checked, so Update prices will pick it up
     if (e.kx == null) delete e.kx;
     lbMsg(was ? 'Saved as your ' + s.name + '.' : 'Saved, and ' + s.name + ' is now marked as owned.');
   }
@@ -561,8 +734,9 @@ function toggleWatch() {
   else {
     if (Object.keys(W).length >= 200) { lbMsg('Your watchlist is full (200). Remove some first.'); return; }
     const p = rawPrice(d, v), s = BY_ID[LB.sid];
-    W[c.id] = { d: s ? s.dex : 0, nm: c.name, s: (d && d.setName) || c.setName, n: c.num, i: c.img || '', v: v || '', p0: p, t0: today(), p, t: Date.now() };
-    lbMsg(p == null ? 'Watching. No price yet; it will show once there are sales.' : 'Watching from ' + money(p) + '. See it in the Value tab.');
+    W[c.id] = { d: s ? s.dex : 0, nm: c.name, s: (d && d.setName) || c.setName, n: c.num, i: c.img || '', v: v || '', p0: p, t0: today(), p, t: d ? d.at : 0, h: [] };
+    recordHist(c.id, p);
+    lbMsg(p == null ? (d ? 'Watching. No price yet; it will show once there are sales.' : 'Watching. The price will load when you\'re back online.') : 'Watching from ' + money(p) + '. See it in the Value tab.');
   }
   save();
 }
@@ -570,7 +744,7 @@ function chooseVersion(k) {
   LB.v = k;
   const { c, d, sid } = LB, e = C[sid];
   if (e && e.k === c.id) { C[sid] = { ...e, kv: k, kx: rawPrice(d, k), kt: Date.now() }; if (C[sid].kx == null) delete C[sid].kx; save(); }
-  if (W[c.id]) { const p = rawPrice(d, k); W[c.id] = { ...W[c.id], v: k, p0: p, t0: today(), p, t: Date.now() }; save(); }
+  // A watched card keeps the version and starting price it was starred with, so its history isn't reset by looking around.
 }
 let qaNum = '';
 function renderQuick() {
@@ -584,15 +758,16 @@ function renderQuick() {
   $('sheetBody').innerHTML = h;
   const inp = $('qaIn'); if (inp) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); }
 }
-let familyCache = null;
+let familyCache = null, BACKUPS = [];
 function renderAccount() {
   let h = `<h2>${me.role === 'local' ? 'This device' : esc(me.name || 'Your account')}</h2>`;
   h += me.role === 'local' ? `<p class="fine">Local mode: no sign-in, data stays in this browser. Add your Firebase settings to config.js to turn on accounts.</p>` : `<p class="fine">${esc(me.email)} · same account as your Workout Tracker</p>`;
   h += `<h3 style="margin-top:18px">Binder</h3><p class="fine" style="margin:2px 0 8px">Base Dex, one card per Pokémon, #1 to #1025. Pockets per page sets every page and pocket number.</p>
     <div class="chips"><button class="chip" data-set="per" data-v="12" aria-pressed="${P.per === 12}">12 (3 × 4)</button><button class="chip" data-set="per" data-v="9" aria-pressed="${P.per === 9}">9 (3 × 3)</button></div>
     <p style="margin:10px 0 0"><b>${ALL.length}</b> slots · <b>${pages()}</b> pages</p>`;
-  h += `<h3 style="margin-top:18px">Your data</h3><p class="fine">Import adds cards you have and keeps everything else. Export a backup or a spreadsheet (CSV) any time.</p>
+  h += `<h3 style="margin-top:18px">Your data</h3><p class="fine">Import adds what's in the file to what you have here (it never removes anything) and uses the file's pockets-per-page setting. Export a backup or a spreadsheet (CSV) any time.</p>
     <div class="row"><label class="btn" for="importFile">Import</label><input type="file" id="importFile" accept="application/json,.json" hidden><button class="btn" data-act="export">Export backup</button><button class="btn" data-act="csv">Export spreadsheet</button></div><div class="msg ok" id="dataMsg"></div>`;
+  if (me.role !== 'local') h += `<h3 style="margin-top:18px">Daily backups</h3><p class="fine">The first time you open the app each day, a copy of your binder is saved to your account. The last seven days are kept.</p><div id="bkList"><button class="btn sm" data-act="backups">Show backups</button></div><div class="msg" id="bkMsg"></div>`;
   if (me.role === 'owner') h += `<h3 style="margin-top:18px">Family</h3><p class="fine">Shared with the Workout Tracker. Everyone on the list gets their own private binder.</p><div id="famList"><p class="fine">Loading…</p></div>
     <form class="row" data-form="addfam" style="margin-top:8px;align-items:flex-end"><label class="f" style="flex:1">Add an email<input type="email" name="email" autocomplete="off" autocapitalize="none" placeholder="name@example.com"></label><button class="btn">Add</button></form><div class="msg" id="famMsg"></div>`;
   if (me.role !== 'local') h += `<button class="btn" data-act="signout" style="margin-top:18px">Sign out</button>`;
@@ -623,10 +798,13 @@ async function shareOrDownload(name, text, type) {
 function doImport(text) {
   let o;
   try { o = JSON.parse(text); } catch (e) { throw new Error('That file is not valid JSON.'); }
-  if (!o || o.kind !== 'dex-binder-backup' || typeof o.cards !== 'object') throw new Error('That file is not a Dex Binder backup.');
-  let added = 0, notes = 0, skipped = 0, picks = 0, watched = 0;
+  if (!o || o.kind !== 'dex-binder-backup' || typeof o.cards !== 'object') throw new Error('That file is not a Skipper-Dex backup.');
+  let added = 0, notes = 0, picks = 0, watched = 0;
   for (const id in o.cards) {
-    const src = o.cards[id]; if (!BY_ID[id]) { skipped++; continue; }
+    if (!o.cards[id] || typeof o.cards[id] !== 'object' || id.length > 80) continue;
+    const src = cleanCard(o.cards[id]);
+    // Slots that aren't in the binder any more (Megas, forms, V cards) are restored as they were, but not shown.
+    if (!BY_ID[id]) { if (!C[id]) C[id] = src; continue; }
     const e = { ...(C[id] || {}) };
     if (src.o && !e.o) { e.o = 1; added++; }
     if (src.u) e.u = 1;
@@ -634,21 +812,22 @@ function doImport(text) {
     if (src.k && !e.k && typeof src.k === 'string') { picks++; for (const k of ['k', 'ki', 'ks', 'kn', 'kv']) if (typeof src[k] === 'string') e[k] = src[k].slice(0, 300); if (typeof src.kx === 'number') e.kx = src.kx; if (typeof src.kt === 'number') e.kt = src.kt; }
     if (Object.keys(e).length) C[id] = e;
   }
-  if (o.watch && typeof o.watch === 'object') for (const id in o.watch) { if (!W[id] && Object.keys(W).length < 200 && o.watch[id] && typeof o.watch[id] === 'object') { W[id] = { ...o.watch[id] }; watched++; } }
+  if (o.watch && typeof o.watch === 'object') for (const id in o.watch) { if (!W[id] && id.length <= 80 && Object.keys(W).length < 200 && o.watch[id] && typeof o.watch[id] === 'object') { W[id] = cleanWatch(o.watch[id]); watched++; } }
   if (o.settings && o.settings.per) { P.per = o.settings.per === 9 ? 9 : 12; buildLayout(); }
   save();
-  return `Added ${added} card${added === 1 ? '' : 's'}${notes ? ', ' + notes + ' note' + (notes === 1 ? '' : 's') : ''}${picks ? ', ' + picks + ' picked card' + (picks === 1 ? '' : 's') : ''}${watched ? ', ' + watched + ' watched' : ''}.${skipped ? ' Skipped ' + skipped + ' Mega, form or V slots that are no longer in the binder.' : ''}`;
+  return `Added ${added} card${added === 1 ? '' : 's'}${notes ? ', ' + notes + ' note' + (notes === 1 ? '' : 's') : ''}${picks ? ', ' + picks + ' picked card' + (picks === 1 ? '' : 's') : ''}${watched ? ', ' + watched + ' watched' : ''}.`;
 }
 function csvText() {
   const q = v => '"' + String(v == null ? '' : v).replace(/"/g, '""') + '"';
   const rows = [['Dex #', 'Name', 'Page', 'Pocket', 'Have', 'My card', 'Version', 'Value (USD, raw)', 'Upgrade wanted', 'Note', 'Difficulty', 'Cheapest raw (USD)', 'Sets']];
   ALL.forEach(s => { const c = C[s.id] || {}, p = POS[s.id], m = M && marketFor(M, s.dex); rows.push([s.dex, s.name, p.page, p.pocket, c.o ? 'Yes' : '', c.k ? `${c.ks || ''} ${c.kn || ''}`.trim() : '', c.kv ? vLabel(c.kv) : '', c.kx != null ? c.kx.toFixed(2) : '', c.u ? 'Yes' : '', c.n || '', s.tier ? TIER[s.tier].l + ' (' + TIER[s.tier].s + ')' : '', m && m.opts.length ? m.opts[0].p.toFixed(2) : '', s.sets.map(setName).join('; ')]); });
-  return rows.map(r => r.map(q).join(',')).join('\r\n');
+  return '\ufeff' + rows.map(r => r.map(q).join(',')).join('\r\n');   // the mark at the start makes Excel read é, ♀ and ♂ correctly
 }
 
 /* ---------- Navigation ---------- */
 function render() {
-  document.querySelectorAll('.tab').forEach(b => b.setAttribute('aria-selected', b.dataset.tab === tab));
+  viewStale = false;
+  document.querySelectorAll('.tab').forEach(b => { if (b.dataset.tab === tab) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current'); });
   if (tab === 'dex') renderDex(); else if (tab === 'binder') renderBinder(); else if (tab === 'need') renderNeed(); else if (tab === 'value') renderValue(); else renderPrint();
 }
 document.querySelector('.tabs').addEventListener('click', e => { const b = e.target.closest('.tab'); if (!b) return; tab = b.dataset.tab; render(); window.scrollTo(0, 0); });
@@ -667,8 +846,8 @@ view.addEventListener('input', e => {
     });
     $('showNone').hidden = any;
   }
-  if (t.id === 'pFrom') { printOpt.from = t.value; clearTimeout(qT); qT = setTimeout(() => { renderPrint(); const f = $('pFrom'); if (f) { f.focus(); } }, 400); }
-  if (t.id === 'pTo') { printOpt.to = t.value; clearTimeout(qT); qT = setTimeout(() => { renderPrint(); const f = $('pTo'); if (f) { f.focus(); } }, 400); }
+  if (t.id === 'pFrom') { printOpt.from = t.value; if (!printOpt.to) $('pTo').value = t.value || 1; paintPrint(); }
+  if (t.id === 'pTo') { printOpt.to = t.value; paintPrint(); }
 });
 view.addEventListener('change', e => {
   const t = e.target;
@@ -688,9 +867,10 @@ view.addEventListener('click', async e => {
     const s = BY_ID[id]; setHave(id, !has(s));
     const li = a.closest('.slot'); li.classList.toggle('have', has(s)); a.setAttribute('aria-pressed', has(s));
     a.setAttribute('aria-label', (has(s) ? 'Mark ' + s.name + ' as missing' : 'Mark ' + s.name + ' as owned'));
+    const pc = $('progCard'); if (pc) pc.outerHTML = progressCard();   // the count updates right away
   }
-  else if (act === 'open') openSheet('slot', id);
-  else if (act === 'quick') { qaNum = ''; openSheet('quick'); }
+  else if (act === 'open') { openSheet('slot', id, a); if (a.closest('[data-pick]') || (has(BY_ID[id]) && !(C[id] || {}).k && tab === 'value')) { const q = $('cardQ'); if (q) q.focus(); } }
+  else if (act === 'quick') { qaNum = ''; openSheet('quick', '', a); }
   else if (act === 'morelist') { filt.limit += 300; renderDex(); }
   else if (act === 'clearf') { filt = { q: '', show: 'all', tier: 0, gen: 0, sort: 'dex', limit: 150 }; renderDex(); }
   else if (act === 'pg') { binderPage += +a.dataset.d; renderBinder(); }
@@ -716,15 +896,15 @@ view.addEventListener('touchend', e => {
 
 /* ---------- Events: sheet ---------- */
 $('acctBtn').addEventListener('click', () => openSheet('account'));
-$('sheetClose').addEventListener('click', () => { closeSheet(); render(); });
-$('sheet').addEventListener('click', e => { if (e.target === $('sheet')) { closeSheet(); render(); } });
+$('sheetClose').addEventListener('click', dismissSheet);
+$('sheet').addEventListener('click', e => { if (e.target === $('sheet')) dismissSheet(); });
 document.addEventListener('keydown', e => {
   if (e.key !== 'Escape') return;
   if (!$('lightbox').hidden) { closeLB(); return; }
-  if (!$('sheet').hidden) { closeSheet(); render(); }
+  if (!$('sheet').hidden) dismissSheet();
 });
 function closeLB() {
-  const changed = LB && LB.changed; $('lightbox').hidden = true; $('lightbox').innerHTML = ''; LB = null;
+  const changed = LB && LB.changed; $('lightbox').hidden = true; $('lightbox').innerHTML = ''; LB = null; setInert();
   if (changed) { if (sheetMode === 'slot') { const pn = $('sheet').querySelector('.panel'), top = pn.scrollTop; renderSlot(); pn.scrollTop = top; } else render(); }
 }
 $('lightbox').addEventListener('click', e => {
@@ -735,16 +915,23 @@ $('lightbox').addEventListener('click', e => {
   if (a.dataset.act === 'lbmine') { setMine(); LB.changed = true; const m = $('lbMsg').textContent; paintLB(); lbMsg(m); }
   if (a.dataset.act === 'lbwatch') { toggleWatch(); LB.changed = true; const m = $('lbMsg').textContent; paintLB(); lbMsg(m); }
 });
-let noteT = null;
+let sheetT = null;
 $('sheetBody').addEventListener('input', e => {
   const t = e.target;
   if (t.id === 'slotNote') {
-    const id = sheetSlot, v = t.value.slice(0, 200);
-    clearTimeout(noteT); noteT = setTimeout(() => { const c = { ...(C[id] || {}) }; if (v.trim()) c.n = v; else delete c.n; if (Object.keys(c).length) C[id] = c; else delete C[id]; save(); }, 400);
+    noteEdit = { id: sheetSlot, v: t.value.slice(0, 200) };
+    clearTimeout(noteT); noteT = setTimeout(commitNote, 400);
+  }
+  if (t.id === 'cardQ') {
+    picQ = t.value.slice(0, 60);
+    const s = BY_ID[sheetSlot];
+    clearTimeout(sheetT); sheetT = setTimeout(() => loadPics(s), 150);
+    // Set codes (MEG, MEW…) are fetched the first time you search a Pokémon's cards.
+    if (/[a-z]/i.test(picQ) && !abbrTried[s.dex] && picCache[s.dex]) { abbrTried[s.dex] = 1; loadAbbrs(picCache[s.dex]).then(ch => { if (ch && sheetSlot === s.id) loadPics(s); }); }
   }
   if (t.id === 'qaIn') {
     qaNum = t.value.replace(/\D/g, '').slice(0, 4);
-    clearTimeout(noteT); noteT = setTimeout(renderQuick, 150);
+    clearTimeout(sheetT); sheetT = setTimeout(renderQuick, 150);
   }
 });
 $('sheetBody').addEventListener('click', async e => {
@@ -759,21 +946,46 @@ $('sheetBody').addEventListener('click', async e => {
   const act = a.dataset.act;
   if (act === 'zoom') { const list = picCache[BY_ID[sheetSlot].dex], c = list && list.find(x => x.id === a.dataset.cid); if (c) zoom(c); return; }
   if (act === 'allpics') { picAll = true; loadPics(BY_ID[sheetSlot]); return; }
+  if (act === 'clearq') { picQ = ''; const q = $('cardQ'); if (q) q.value = ''; loadPics(BY_ID[sheetSlot]); return; }
   if (act === 'retrypics') { delete picCache[BY_ID[sheetSlot].dex]; loadPics(BY_ID[sheetSlot]); return; }
   if (act === 'sw-own') { const s = BY_ID[sheetSlot]; setHave(s.id, !has(s)); renderSlot(); }
   else if (act === 'sw-up') { const c = { ...(C[sheetSlot] || {}) }; if (c.u) delete c.u; else c.u = 1; if (Object.keys(c).length) C[sheetSlot] = c; else delete C[sheetSlot]; save(); renderSlot(); }
   else if (act === 'goto') gotoSlot(sheetSlot);
-  else if (act === 'step') { const n = ALL[BY_ID[sheetSlot].order + (+a.dataset.d)]; if (n) { sheetSlot = n.id; picAll = false; picSort = 'new'; $('sheet').querySelector('.panel').scrollTop = 0; renderSlot(); } }
+  else if (act === 'step') { const n = ALL[BY_ID[sheetSlot].order + (+a.dataset.d)]; if (n) { sheetSlot = n.id; picAll = false; picSort = 'new'; picQ = ''; $('sheet').querySelector('.panel').scrollTop = 0; renderSlot(); } }
   else if (act === 'qa') {
     const s = BY_ID[a.dataset.id], was = has(s);
     setHave(s.id, !was);
     qaNum = ''; renderQuick();
     const m = $('qaMsg'); if (m) m.textContent = was ? `Removed ${s.name}.` : `Added ${s.name} · ${posText(s)}`;
   }
-  else if (act === 'export') { flush(); const m = $('dataMsg'); m.textContent = await shareOrDownload('dex-binder-' + today() + '.json', JSON.stringify({ app: APP_NAME, kind: 'dex-binder-backup', v: 3, exported: today(), cards: C, settings: P, watch: W }, null, 1), 'application/json'); }
-  else if (act === 'csv') { const m = $('dataMsg'); m.textContent = await shareOrDownload('dex-binder-' + today() + '.csv', csvText(), 'text/csv'); }
+  else if (act === 'export') { saveNow(); const m = $('dataMsg'); m.textContent = await shareOrDownload('skipper-dex-' + today() + '.json', JSON.stringify({ app: APP_NAME, kind: 'dex-binder-backup', v: 3, exported: today(), cards: C, settings: P, watch: W }, null, 1), 'application/json'); }
+  else if (act === 'backups') {
+    const el = $('bkList'); el.innerHTML = '<p class="fine">Loading…</p>';
+    try {
+      BACKUPS = await store.backups();
+      el.innerHTML = BACKUPS.length ? `<ul class="list" style="padding:0 12px">${BACKUPS.map((b, i) => { const n = Object.values(b.cards || {}).filter(c => c && c.o).length; return `<li class="row sp" style="min-height:48px"><span>${esc(fmtD(b.backupDay))} <span class="fine">· ${n} card${n === 1 ? '' : 's'}</span></span><button class="link" data-act="restore" data-i="${i}">Restore</button></li>`; }).join('')}</ul>` : '<p class="fine">No backups yet. The first one is made the next time the app opens with a connection.</p>';
+    } catch (err) { el.innerHTML = '<p class="msg">Couldn\'t load backups. Check your connection.</p>'; }
+  }
+  else if (act === 'restore') {
+    const b = BACKUPS[+a.dataset.i]; if (!b) return;
+    const n = Object.values(b.cards || {}).filter(c => c && c.o).length;
+    if (!confirm(`Replace your binder with the backup from ${fmtD(b.backupDay)} (${n} cards)? Anything you've changed since then is lost. You can export a copy first.`)) return;
+    saveNow();
+    applyLoaded({ cards: b.cards || {}, settings: b.settings || {}, watch: b.watch || {} });
+    store.replace(fullDoc());
+    $('bkMsg').className = 'msg ok'; $('bkMsg').textContent = 'Restored the backup from ' + fmtD(b.backupDay) + '.';
+    viewStale = true;
+  }
+  else if (act === 'csv') { const m = $('dataMsg'); m.textContent = await shareOrDownload('skipper-dex-' + today() + '.csv', csvText(), 'text/csv'); }
   else if (act === 'rmfam') { const em = a.dataset.email; if (confirm('Remove ' + em + '? Their data stays, but they lose access to both apps.')) { try { await be.setFamily(familyCache.filter(x => x !== em)); familyCache = familyCache.filter(x => x !== em); paintFamily(); } catch (err) { $('famMsg').textContent = 'Could not save.'; } } }
-  else if (act === 'signout') { closeSheet(); if (be) be.signOutUser(); }
+  else if (act === 'signout') { saveNow(); closeSheet(); await settle(2500); forgetSnap(); if (be) be.signOutUser(); }   // save first: after sign-out the server refuses it
+});
+$('sheetBody').addEventListener('keydown', e => {
+  if (e.target.id !== 'cardQ' || e.key !== 'Enter') return;
+  e.preventDefault();
+  clearTimeout(sheetT);
+  const s = BY_ID[sheetSlot];
+  loadPics(s).then(() => { const first = $('cardPics') && $('cardPics').querySelector('.pic'); if (first && picQ.trim()) { e.target.blur(); first.click(); } });
 });
 $('sheetBody').addEventListener('change', e => {
   if (e.target.id !== 'importFile') return;
@@ -809,7 +1021,7 @@ function showGate(kind, opts) {
   document.body.classList.toggle('gated', !!kind);
   if (!kind) { $('gate').innerHTML = ''; return; }
   const email = opts.email || '';
-  let h = `<div class="gatebox"><h1>${esc(APP_NAME)}</h1>`;
+  let h = `<div class="gatebox"><h1 class="brand">${brandHTML()}</h1>`;
   if (kind === 'loading') h += `<p class="fine">Loading…</p>`;
   if (kind === 'signin') h += `<h2>Sign in</h2><p class="fine">Use the same account as your Workout Tracker.</p>
     <form data-form="signin"><label class="f">Email<input type="email" name="email" autocomplete="username" autocapitalize="none" required value="${esc(email)}"></label>
@@ -840,27 +1052,47 @@ function showGate(kind, opts) {
 function gateMsg(t, ok) { const m = $('gateMsg'); if (m) { m.textContent = t; m.className = 'msg' + (ok ? ' ok' : ''); } }
 async function enter(user) {
   gateUser = user;
-  if (!user) { if (store) { clearTimeout(saveT); flush(); } closeSheet(); resetState(); view.innerHTML = ''; showGate('signin'); return; }
+  const my = ++session;
+  const keep = preview && user && user.uid === me.uid && user.emailVerified;   // the account the preview showed: keep it on screen
+  if (store) { saveNow(); if (store.close) store.close(); closeSheet(); resetState(); view.innerHTML = ''; }
+  else if (preview && !keep) { preview = false; closeSheet(); resetState(); view.innerHTML = ''; }
+  if (!keep) preview = false;
+  if (!user) { forgetSnap(); showGate('signin'); return; }
   if (!user.emailVerified) { showGate('verify', { email: user.email }); return; }
-  showGate('loading');
+  if (!keep) showGate('loading');
   const flag = 'dex-member:' + user.uid;
-  let role;
+  let role, known = null;
+  try { known = localStorage.getItem(flag); } catch (e) { /* ignore */ }
   try {
-    role = await be.membership(user, OWNER_EMAIL);
+    // Seen this account on this phone before: don't wait more than a few seconds for the family list on a weak signal.
+    role = await be.membership(user, OWNER_EMAIL, known ? 2500 : 0);
     try { if (role === 'none') localStorage.removeItem(flag); else localStorage.setItem(flag, role); } catch (e) { /* ignore */ }
   } catch (e) {
     try { role = localStorage.getItem(flag); } catch (x) { role = null; }
-    if (!role) { showGate('loaderr'); return; }
+    if (my !== session) return;
+    if (!role) { preview = false; resetState(); view.innerHTML = ''; showGate('loaderr'); return; }
   }
-  if (role === 'none') { showGate('notmember', { email: user.email }); return; }
+  if (my !== session) return;   // a newer sign-in, sign-out or retry took over
+  if (role === 'none') { if (preview) { preview = false; resetState(); view.innerHTML = ''; forgetSnap(); } showGate('notmember', { email: user.email }); return; }
   me = { uid: user.uid, email: user.email, name: user.displayName || '', role };
   store = be.binderStore(user.uid);
   await startApp();
 }
 async function startApp() {
-  try { applyLoaded(await store.load()); }
-  catch (e) { showGate('loaderr'); return; }
-  store.onStatus(st => { lastSt = st; showStatus(); });
+  const my = session;
+  let r;
+  try { r = await store.load(60000); if (my !== session) return; }
+  catch (e) { if (my === session) { preview = false; resetState(); view.innerHTML = ''; showGate('loaderr'); } return; }
+  store.onStatus(st => { if (my !== session) return; lastSt = st; showStatus(); });
+  store.watch(d => { if (my === session) onRemote(d); });
+  if (preview) {
+    // Already on screen from this phone's copy: bring in what the account has, keep what was changed meanwhile, then send it.
+    preview = false;
+    if (r.data) onRemote(r.data); else setBase();   // a brand-new account: everything here is new
+    showStatus(); dirty = true; flush(); snapNow();
+    return;
+  }
+  applyLoaded(r.data); ready = true; snapNow();
   $('acctBtn').textContent = me.role === 'local' ? '⚙' : ((me.name || me.email || '·').trim().charAt(0).toUpperCase() || '·');
   showGate(null); tab = 'dex'; M = undefined; loadMarket(); render(); showStatus();
 }
@@ -889,12 +1121,13 @@ $('gate').addEventListener('submit', async e => {
 
 /* ---------- Boot ---------- */
 document.title = APP_NAME;
-$('appName').textContent = APP_NAME;
+function brandHTML() { const i = APP_NAME.indexOf('-'); return i > 0 ? `${esc(APP_NAME.slice(0, i))}<span class="dx">${esc(APP_NAME.slice(i))}</span>` : esc(APP_NAME); }
+// The header keeps its two-color Skipper-Dex wordmark from index.html.
 buildLayout();
 if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('./sw.js').catch(() => { /* offline install unavailable */ });
 (async function boot() {
   if (!FIREBASE_CONFIG) { me = { role: 'local', name: '', email: '' }; store = localStore('local'); await startApp(); return; }
-  showGate('loading');
+  if (!openPreview()) showGate('loading');
   try { be = await import('./backend.js'); be.init(FIREBASE_CONFIG); be.onUser(u => { enter(u); }); }
   catch (e) { $('gate').innerHTML = `<div class="gatebox"><h1>${esc(APP_NAME)}</h1><p class="msg">Could not start: ${esc(e.message || e)}. Check FIREBASE_CONFIG in js/config.js.</p></div>`; }
 })();

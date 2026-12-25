@@ -1,27 +1,39 @@
 // Offline support. Bump VERSION when you change files so phones pick up the new copy.
-const VERSION = 'v8';
-const CACHE = 'dex-binder-' + VERSION;
+const VERSION = 'v10';
+const CACHE = 'dex-binder-' + VERSION;   // site files, one cache per version
+const IMG = 'dex-binder-img';            // card pictures, kept across versions
+const DATA = 'dex-binder-data';          // the latest prices.json, kept across versions so an update doesn't leave you without prices offline
+const PRICES = new URL('./data/prices.json', self.location).href;
 const ASSETS = [
   './', './index.html', './css/app.css', './manifest.webmanifest',
   './js/app.js', './js/data.js', './js/cards.js', './js/names.js', './js/util.js', './js/config.js', './js/store-local.js', './js/backend.js',
   './js/vendor/firebase.js',
   './icons/icon-192.png', './icons/icon-512.png', './icons/apple-touch-icon.png'
 ];
-self.addEventListener('install', e => { e.waitUntil(caches.open(CACHE).then(c => c.addAll(ASSETS)).then(() => self.skipWaiting())); });
+// 'reload' skips the browser's own cache: GitHub Pages lets it keep files for 10 minutes, which could mix old files into a new version.
+self.addEventListener('install', e => { e.waitUntil(caches.open(CACHE).then(c => c.addAll(ASSETS.map(u => new Request(u, { cache: 'reload' })))).then(() => self.skipWaiting())); });
 self.addEventListener('activate', e => {
-  e.waitUntil(caches.keys().then(keys => Promise.all(keys.filter(k => k.startsWith('dex-binder-') && k !== CACHE && k !== IMG).map(k => caches.delete(k)))).then(() => self.clients.claim()));
+  e.waitUntil((async () => {
+    const old = (await caches.keys()).filter(k => k.startsWith('dex-binder-') && ![CACHE, IMG, DATA].includes(k));
+    // Up to v8, prices lived in the versioned cache. Carry them over before deleting it.
+    const data = await caches.open(DATA);
+    if (!await data.match(PRICES)) for (const k of old) { const p = await (await caches.open(k)).match(PRICES); if (p) { await data.put(PRICES, p); break; } }
+    await Promise.all(old.map(k => caches.delete(k)));
+    await self.clients.claim();
+  })());
 });
 // Small card pictures from TCGdex: cache first (they never change), so your binder pages and card show list work offline.
-const IMG = 'dex-binder-img';
 async function cardImage(req) {
   const cache = await caches.open(IMG);
   const hit = await cache.match(req);
   if (hit) return hit;
   const res = await fetch(req);
   if (res && res.ok && res.type === 'cors') {
-    await cache.put(req, res.clone());
-    const keys = await cache.keys();
-    if (keys.length > 1500) await Promise.all(keys.slice(0, 200).map(k => cache.delete(k)));   // oldest first
+    try {
+      await cache.put(req, res.clone());
+      const keys = await cache.keys();
+      if (keys.length > 1500) await Promise.all(keys.slice(0, 200).map(k => cache.delete(k)));   // oldest first
+    } catch (e) { /* storage full: still show the picture */ }
   }
   return res;
 }
@@ -33,10 +45,12 @@ self.addEventListener('fetch', e => {
   if (url.hostname === 'assets.tcgdex.net' && url.pathname.endsWith('/low.webp') && req.mode === 'cors') { e.respondWith(cardImage(req)); return; }
   if (url.origin !== self.location.origin) return;
   e.respondWith((async () => {
-    const cache = await caches.open(CACHE);
+    const prices = url.href.split('?')[0] === PRICES;
+    const cache = await caches.open(prices ? DATA : CACHE);
     try {
       const res = await Promise.race([fetch(req), new Promise((_, rej) => setTimeout(() => rej(new Error('slow')), url.pathname.endsWith('.json') ? 10000 : 3000))]);
-      if (res && res.ok) cache.put(url.pathname.endsWith('/data/prices.json') ? url.origin + url.pathname : req, res.clone());   // one copy of prices, not one a day
+      if (res.status >= 500) return await cache.match(req, { ignoreSearch: true }) || res;   // GitHub Pages is having trouble
+      if (res.ok) e.waitUntil(cache.put(prices ? PRICES : req, res.clone()).catch(() => { /* storage full */ }));   // one copy of prices, not one a day
       return res;
     } catch (err) {
       const hit = await cache.match(req, { ignoreSearch: true }) || (req.mode === 'navigate' ? await cache.match('./index.html') : null);
