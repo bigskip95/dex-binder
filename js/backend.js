@@ -105,7 +105,7 @@ export function binderStore(uid) {
   // A copy of the binder as the server had it, once a day per device, in one of seven weekday slots.
   function backup(data) {
     if (backedUp || !data) return; backedUp = true;
-    const day = new Date().toISOString().slice(0, 10), key = 'dex-binder:backup:' + uid;
+    const now = new Date(), day = new Date(now - now.getTimezoneOffset() * 60000).toISOString().slice(0, 10), key = 'dex-binder:backup:' + uid;   // your local date
     try { if (localStorage.getItem(key) === day) return; localStorage.setItem(key, day); } catch (e) { /* storage blocked: back up anyway */ }
     const slot = doc(db, 'users', uid, 'binder', 'backup-' + ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][new Date().getDay()]);
     // Another device may already have saved today's copy: keep that one, it's the earliest of the day.

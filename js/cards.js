@@ -8,7 +8,7 @@ import { baseName } from './names.js';
 
 const API = 'https://api.tcgdex.net/v2/en';
 const DAY = 86400000, TTL = 7 * DAY, PRICE_TTL = 12 * 3600000;   // card lists a week, so new sets show up soon
-const P_CARDS = 'dex-binder:tcg-cards:v1:', P_DETAIL = 'dex-binder:tcg-card:v1:', K_SETS = 'dex-binder:tcg-sets:v2', K_ABBR = 'dex-binder:tcg-abbr:v1';
+const P_CARDS = 'dex-binder:tcg-cards:v2:', P_DETAIL = 'dex-binder:tcg-card:v1:', K_SETS = 'dex-binder:tcg-sets:v2', K_ABBR = 'dex-binder:tcg-abbr:v1';
 
 function cacheGet(k, ttl, stale) {
   try { const r = localStorage.getItem(k); if (!r) return null; const o = JSON.parse(r); return (stale || Date.now() - o.t < (ttl || TTL)) ? o.v : null; } catch (e) { return null; }
@@ -48,7 +48,7 @@ async function fetchJSON(url) {
 let setsPromise = null;
 function sets() {
   if (!setsPromise) {
-    const hit = cacheGet(K_SETS);
+    const hit = cacheGet(K_SETS, DAY);   // the set list is checked daily, so a new set is noticed within a day
     setsPromise = hit ? Promise.resolve(hit) : getJSON(API + '/sets').then(list => {
       const m = {}; (list || []).forEach((s, i) => { const cc = s.cardCount || {}; m[s.id] = { n: s.name, i, o: cc.official || 0, t: cc.total || 0 }; });
       cacheSet(K_SETS, m); return m;
@@ -62,23 +62,28 @@ const isPocket = c => /\/tcgp\//.test(c.img || '') || /^(A\d+[a-z]?|B\d+[a-z]?|P
 
 // [{ id, num, name, img, setId, setName, official, total, order }] newest first.
 // isOf(cardName) says whether a card features this Pokémon; setOrder(name) gives a release position when known.
+// A card list is fetched again after 7 days, when TCGdex adds a set (checked daily), or when you tap Refresh.
+// Both lookups are merged: by Pokédex number, and by name (which catches new cards before their number is filled in).
+export function forgetCards(dex) { try { localStorage.removeItem(P_CARDS + dex); } catch (e) { /* ignore */ } }
 export async function cardsFor(dex, pokemon, setOrder, isOf) {
   const key = P_CARDS + dex;
-  let list = cacheGet(key);
-  if (!list) {
-    const old = cacheGet(key, 0, true) || [];   // expired copy, still better than nothing with no signal
-    let raw = [], clean = true;
-    for (const url of [`${API}/cards?dexId=eq:${dex}`, `${API}/cards?dexId=${dex}`, `${API}/cards?name=${encodeURIComponent(baseName(pokemon))}`]) {
-      try { const r = await getJSON(url); raw = (Array.isArray(r) ? r : []).filter(c => c && c.name && isOf(c.name)); }
-      catch (e) { if (url.includes('name=') && !old.length) throw e; raw = []; clean = false; }
-      if (raw.length) break;
-    }
-    list = raw.map(c => ({ id: c.id, num: String(c.localId || ''), name: c.name, img: c.image || '' }));
-    if (!list.length) list = old;
-    else if (clean) cacheSet(key, list);   // don't keep an empty or partly failed answer for 30 days
-  }
   let setMap = {};
   try { setMap = await sets(); } catch (e) { /* names fall back to set ids */ }
+  const nSets = Object.keys(setMap).length;
+  let entry = cacheGet(key);
+  if (entry && Array.isArray(entry)) entry = null;                    // older format: fetch again
+  if (entry && nSets && entry.n < nSets) entry = null;                // TCGdex has a set this list hasn't seen
+  let list = entry && entry.list;
+  if (!list) {
+    const old = cacheGet(key, 0, true), oldList = old && !Array.isArray(old) ? old.list : (old || []);   // still better than nothing with no signal
+    const got = await Promise.allSettled([`${API}/cards?dexId=eq:${dex}`, `${API}/cards?name=${encodeURIComponent(baseName(pokemon))}`].map(getJSON));
+    const raw = new Map();
+    for (const g of got) if (g.status === 'fulfilled' && Array.isArray(g.value)) for (const c of g.value) if (c && c.id && c.name && isOf(c.name)) raw.set(c.id, c);
+    if (got.every(g => g.status === 'rejected') && !oldList.length) throw got[0].reason;
+    list = [...raw.values()].map(c => ({ id: c.id, num: String(c.localId || ''), name: c.name, img: c.image || '' }));
+    if (!list.length) list = oldList;
+    else if (got.every(g => g.status === 'fulfilled')) cacheSet(key, { n: nSets, list });   // don't keep an empty or partly failed answer
+  }
   return list.map(c => {
     const setId = c.num && c.id.endsWith('-' + c.num) ? c.id.slice(0, -(c.num.length + 1)) : c.id.replace(/-[^-]*$/, '');
     const s = setMap[setId];
@@ -126,8 +131,11 @@ export function cardFinder(query, pokemonWords) {
     return !num && loose.some((x, i) => normNum(c.num) === x && loose.every((y, j) => j === i || inHay(y)));
   };
 }
-export const thumb = c => c.img ? c.img + '/low.webp' : '';
-export const large = c => c.img ? c.img + '/high.webp' : '';
+// Pictures: TCGdex gives a base address (add /low.webp or /high.webp); Japanese cards use TCGplayer's full addresses.
+export const isTcgdexImg = u => /^https:\/\/assets\.tcgdex\.net\//.test(u || '');
+export const thumbFrom = base => !base ? '' : isTcgdexImg(base) ? base + '/low.webp' : base;
+export const thumb = c => thumbFrom(c.img);
+export const large = c => c.big || (c.img && isTcgdexImg(c.img) ? c.img + '/high.webp' : c.img || '');
 
 /* ---------- Prices ---------- */
 const n2 = v => (typeof v === 'number' && isFinite(v) && v > 0) ? Math.round(v * 100) / 100 : null;
@@ -147,6 +155,7 @@ function slim(c) {
 const inflight = {};
 // Full record with prices. Fresh copy if under 12 hours old; otherwise the network; if that fails, the old copy (marked stale).
 export async function cardDetail(id) {
+  if (String(id).startsWith('jp-')) return jpDetail(id);
   const k = P_DETAIL + id;
   const hit = cacheGet(k, PRICE_TTL); if (hit) return hit;
   if (inflight[id]) return inflight[id];
@@ -197,7 +206,7 @@ export function priceChartingUrl(c, d) {
   return 'https://www.pricecharting.com/search-products?type=prices&q=' + encodeURIComponent(`${c.name} ${(d && d.setName) || c.setName} ${n}`.trim());
 }
 export function ebaySoldUrl(c, d) {
-  const q = `${c.name} ${numOf(c, d)} -psa -bgs -cgc -sgc -graded`;
+  const q = `${c.name} ${numOf(c, d)}${c.lang === 'ja' ? ' japanese' : ''} -psa -bgs -cgc -sgc -graded`;
   return 'https://www.ebay.com/sch/i.html?_nkw=' + encodeURIComponent(q) + '&LH_Sold=1&LH_Complete=1&_sop=13';
 }
 export function tcgplayerUrl(c, d, v) {
@@ -207,11 +216,11 @@ export function tcgplayerUrl(c, d, v) {
 
 /* ---------- Nightly price file (built by the "Update prices" GitHub Action) ---------- */
 let marketP = null;
+const stamp = () => { const d = new Date(); return d.getFullYear() + '' + (d.getMonth() + 1) + d.getDate(); };
 export function market() {
   if (!marketP) {
-    const d = new Date(), stamp = d.getFullYear() + '' + (d.getMonth() + 1) + d.getDate();
     // { dex, sets, updated } when there's a price file; { missing: true } before the first Action run; null if it couldn't be reached.
-    marketP = fetch('./data/prices.json?d=' + stamp).then(r => { if (r.status === 404) return { missing: true }; if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+    marketP = fetch('./data/prices.json?d=' + stamp()).then(r => { if (r.status === 404) return { missing: true }; if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
       .then(j => (j && (j.missing || (j.dex && j.sets))) ? j : null)
       .then(j => { if (!j) marketP = null; return j; })
       .catch(() => { marketP = null; return null; });
@@ -222,4 +231,44 @@ export function market() {
 export function marketFor(m, dex) {
   const e = m && m.dex && m.dex[dex]; if (!e) return null;
   return { count: e[0], opts: e.slice(1).map(o => ({ p: o[0], name: o[1], set: m.sets[o[2]] || '', num: o[3], pid: o[4], sub: o[5] || '', listing: o[6] === 1 })) };
+}
+
+// Art cards for a Pokémon from the nightly file: { count, opts: [{ p, name, set, num, pid, label }] } (cheapest first).
+export function artFor(m, dex) {
+  const e = m && m.art && m.art[dex]; if (!e) return null;
+  return { count: e[0], opts: e.slice(1).map(o => ({ p: o[0], name: o[1], set: m.sets[o[2]] || '', num: o[3], pid: o[4], label: o[5] })) };
+}
+
+/* ---------- Japanese cards (TCGplayer "Pokemon Japan", built nightly into data/jp/jp-<n>.json) ---------- */
+// Each file holds 100 Pokémon. Rows: [TCGplayer id, name, set, number, rarity, art label, price, version, 1 if a listing].
+export const JP_CHUNK = 100;
+const jpFiles = {};
+function jpFile(dex) {
+  const k = Math.floor((dex - 1) / JP_CHUNK);
+  if (!jpFiles[k]) jpFiles[k] = fetch(`./data/jp/jp-${k}.json?d=${stamp()}`)
+    .then(r => { if (r.status === 404) return null; if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+    .catch(e => { delete jpFiles[k]; throw e; });
+  return jpFiles[k];
+}
+const cdn = (pid, size) => `https://tcgplayer-cdn.tcgplayer.com/product/${pid}_${size}.jpg`;
+function jpCard(dex, f, r) {
+  const set = f.sets[r[2]] || '', m = String(r[3] || '').match(/^([A-Za-z-]*\d+[A-Za-z]*)(?:\/(\d+))?$/);
+  return { id: `jp-${dex}-${r[0]}`, pid: r[0], name: r[1], setName: set, setId: set.split(':')[0].trim(), abbr: set.split(':')[0].trim(),
+    num: m ? m[1] : String(r[3] || ''), official: m && m[2] ? +m[2] : 0, total: 0, rarity: r[4] || '', art: r[5] || '',
+    img: cdn(r[0], '200w'), big: cdn(r[0], 'in_1000x1000'), lang: 'ja', price: r[6], sub: r[7] || 'normal', listing: r[8] === 1, updated: f.updated };
+}
+// null when the Japanese files haven't been built yet.
+export async function jpCardsFor(dex) {
+  const f = await jpFile(dex); if (!f) return null;
+  return (f.dex[dex] || []).map(r => jpCard(dex, f, r));
+}
+async function jpDetail(id) {
+  const [, dex, pid] = String(id).match(/^jp-(\d+)-(\d+)$/) || [];
+  const f = dex && await jpFile(+dex);
+  const r = f && (f.dex[dex] || []).find(x => String(x[0]) === pid);
+  if (!r) throw new Error('not found');
+  const c = jpCard(+dex, f, r), tp = {};
+  if (c.price != null) tp[c.sub] = { m: c.listing ? null : c.price, l: c.listing ? c.price : null, mid: null, h: null, pid: c.pid };
+  else tp[c.sub] = { m: null, l: null, mid: null, h: null, pid: c.pid };
+  return { id, name: c.name, num: c.num, img: c.img, setName: c.setName, official: c.official || null, rarity: c.rarity, tp, tpAt: f.updated || null, at: Date.now(), lang: 'ja' };
 }

@@ -3,7 +3,7 @@ import { DATA } from './data.js';
 import { today, esc, clone, fmtD } from './util.js';
 import { localStore } from './store-local.js';
 import { cardsFor, thumb, large, cardDetail, cachedDetail, pool, rawPrice, variants, vLabel, defaultVariant,
-  priceChartingUrl, ebaySoldUrl, tcgplayerUrl, market, marketFor, cardFinder, loadAbbrs } from './cards.js';
+  priceChartingUrl, ebaySoldUrl, tcgplayerUrl, market, marketFor, cardFinder, loadAbbrs, thumbFrom, isTcgdexImg, jpCardsFor, artFor, forgetCards } from './cards.js';
 import { makeMatcher } from './names.js';
 
 const $ = id => document.getElementById(id);
@@ -37,6 +37,10 @@ function inkOn(hex) {
 const tcolor = s => TYPE_COLOR[s.types[0]] || '#7E8A9A';
 const setName = i => DATA.sets[i][0];
 const MATCH = makeMatcher(DATA.slots.map(([, dex, name]) => [dex, name]));
+// <img> for a card picture. TCGdex pictures are fetched with CORS so the app can keep them offline; TCGplayer's aren't.
+const cardImg = (base, attrs = '') => base ? `<img src="${esc(thumbFrom(base))}" alt="" loading="lazy" decoding="async"${isTcgdexImg(base) ? ' crossorigin="anonymous"' : ''}${attrs}>` : '';
+const LANGS = { en: 'English', ja: 'Japanese', ko: 'Korean', 'zh-tw': 'Chinese (Traditional)', 'zh-cn': 'Chinese (Simplified)', other: 'Other' };
+const langTag = l => l && l !== 'en' ? `<span class="lang">${esc(({ ja: 'JP', ko: 'KR', 'zh-tw': 'CN', 'zh-cn': 'CN', other: '··' })[l] || l.toUpperCase())}</span>` : '';
 const money = v => v == null ? '—' : '$' + (v >= 1000 ? Math.round(v).toLocaleString() : v >= 100 ? v.toFixed(0) : v.toFixed(2));
 function ago(t) {
   if (!t) return '';
@@ -59,11 +63,11 @@ let BASE = { cards: {}, watch: {}, settings: '' };
 // signal). Edits are kept and sent once the account's binder loads.
 let preview = false;
 let ready = false, session = 0, valBusy = false, watchBusy = false, noteEdit = null, noteT = null, viewStale = false;
-let C, W, P, M = null, tab, filt, binderPage, needMode, printOpt, sheetMode, sheetSlot, store, dirty, saveT, be, me, lastSt;
+let C, W, P, M = null, tab, filt, binderPage, needMode, showArt = false, printOpt, sheetMode, sheetSlot, store, dirty, saveT, be, me, lastSt;
 function defaults() { return { per: 12 }; }
 function resetState() {
-  C = {}; W = {}; P = defaults(); tab = 'dex'; filt = { q: '', show: 'all', tier: 0, gen: 0, sort: 'dex', limit: 150 };
-  binderPage = 1; needMode = 'hard'; printOpt = { what: 'missing', from: '', to: '' };
+  C = {}; W = {}; P = defaults(); tab = 'dex'; filt = { q: '', show: 'all', tier: 0, gen: 0, sort: 'dex', limit: 150, art: false, set: '' };
+  binderPage = 1; needMode = 'hard'; showArt = false; printOpt = { what: 'missing', from: '', to: '' };
   sheetMode = null; sheetSlot = null; store = null; ready = false; dirty = false; clearTimeout(saveT); BASE = { cards: {}, watch: {}, settings: '' };
   valBusy = false; watchBusy = false; noteEdit = null; clearTimeout(noteT); me = null; lastSt = { pending: 0, err: null };
 }
@@ -75,6 +79,10 @@ function buildLayout() {
   ALL.forEach((s, i) => { POS[s.id] = { i, page: Math.floor(i / P.per) + 1, pocket: (i % P.per) + 1 }; });
 }
 const pages = () => Math.ceil(ALL.length / P.per);
+// Pockets per page: 9 (3 × 3), 12 (3 × 4) or 16 (4 × 4).
+const okPer = v => [9, 12, 16].includes(v) ? v : 12;
+const cols = () => P.per === 16 ? 4 : 3;
+const colName = (pocket) => { const c = cols(), i = (pocket - 1) % c; return c === 4 ? ['far left', 'left of center', 'right of center', 'far right'][i] : ['left', 'middle', 'right'][i]; };
 const has = s => !!(C[s.id] && C[s.id].o);
 const posText = s => `p.${POS[s.id].page} · ${POS[s.id].pocket}`;
 // Live rank among what you still need, hardest first.
@@ -136,7 +144,7 @@ function onRemote(d) {
     }
   }
   if (canon(P) === BASE.settings && d.settings) {
-    const np = { per: d.settings.per === 9 ? 9 : 12 };
+    const np = { per: okPer(d.settings.per) };
     if (canon(np) !== BASE.settings) { P = np; BASE.settings = canon(np); changed = true; }
   }
   if (!changed) return;
@@ -176,7 +184,7 @@ function cleanCard(e) {
   const o = {};
   if (e.o) o.o = 1; if (e.u) o.u = 1;
   const n = str(e.n, 200); if (n) o.n = n;
-  for (const k of ['k', 'ki', 'ks', 'kn', 'kv']) { const v = str(e[k], 300); if (v !== undefined) o[k] = v; }
+  for (const k of ['k', 'ki', 'ks', 'kn', 'kv', 'kl']) { const v = str(e[k], 300); if (v !== undefined) o[k] = v; }
   for (const k of ['kx', 'kt']) { const v = numb(e[k]); if (v !== undefined) o[k] = v; }
   return o;
 }
@@ -205,7 +213,7 @@ function applyLoaded(d) {
   if (d && d.watch && typeof d.watch === 'object') for (const id in d.watch) if (d.watch[id] && typeof d.watch[id] === 'object') W[id] = cleanWatch(d.watch[id]);
   // Slots that aren't in the binder any more (Megas, forms, V cards from the earlier layout) are kept but not shown.
   if (d && d.cards && typeof d.cards === 'object') for (const id in d.cards) if (d.cards[id] && typeof d.cards[id] === 'object') C[id] = cleanCard(d.cards[id]);
-  if (d && d.settings && d.settings.per === 9) P.per = 9;
+  if (d && d.settings) P.per = okPer(d.settings.per);
   buildLayout();
   setBase();
 }
@@ -232,9 +240,19 @@ function progressCard() {
 }
 
 /* ---------- Dex tab ---------- */
+// A Pokémon has art cards if the nightly prices found any (any era), or your difficulty sheet listed some.
+const hasArt = s => !!((M && M.art && M.art[s.dex]) || DATA.art[s.dex]);
+// Sets your picked cards come from, most first: [[set, count], …]
+function mySets() {
+  const n = {};
+  for (const s of ALL) { const c = C[s.id]; if (has(s) && c.k && c.ks) n[c.ks] = (n[c.ks] || 0) + 1; }
+  return Object.entries(n).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+}
 function filtered() {
   const q = norm(filt.q), num = /^#?\d+$/.test(filt.q.trim()) ? parseInt(filt.q.replace('#', ''), 10) : null;
   const list = ALL.filter(s => {
+    if (filt.art && !hasArt(s)) return false;
+    if (filt.set && !(has(s) && C[s.id].ks === filt.set)) return false;
     if (filt.gen && s.gen !== filt.gen) return false;
     if (filt.tier && s.tier !== filt.tier) return false;
     if (filt.show === 'have' && !has(s)) return false;
@@ -249,8 +267,9 @@ function filtered() {
 }
 function slotRow(s) {
   const c = C[s.id] || {}, miss = !has(s);
-  const mine = !miss && c.k ? `${esc(c.ks || '')} ${esc(c.kn || '')}${c.kx ? ' · ' + money(c.kx) : ''}` : '';
-  const extra = [miss && s.tier ? tierBadge(s) : '', mine, c.u ? '<span class="flag">Upgrade wanted</span>' : '', c.n ? esc(c.n) : ''].filter(Boolean).join(' · ');
+  const mine = !miss && c.k ? `${langTag(c.kl)} ${esc(c.ks || '')} ${esc(c.kn || '')}${c.kx ? ' · ' + money(c.kx) : ''}`.trim() : '';
+  const art = (miss || c.u) && filt.art && M && artFor(M, s.dex);
+  const extra = [miss && s.tier ? tierBadge(s) : '', mine, art ? `<span class="artb">★ ${art.count} art from ${money(art.opts[0].p)}</span>` : '', c.u ? '<span class="flag">Upgrade wanted</span>' : '', c.n ? esc(c.n) : ''].filter(Boolean).join(' · ');
   return `<li class="slot${has(s) ? ' have' : ''}" data-id="${s.id}"><button class="own" data-act="own" aria-label="${has(s) ? 'Mark ' + esc(s.name) + ' as missing' : 'Mark ' + esc(s.name) + ' as owned'}" aria-pressed="${has(s)}"><i>✓</i></button>
     <button class="main" data-act="open"><span class="nm"><span class="num">${pad4(s.dex)}</span> ${esc(s.name)}</span>${extra ? `<span class="sub">${extra}</span>` : ''}</button>
     <span class="pos">${posText(s)}</span></li>`;
@@ -260,10 +279,12 @@ function renderDex() {
   let h = progressCard();
   h += `<div class="filters"><div class="search"><input type="search" id="q" placeholder="Name or number" value="${esc(filt.q)}" autocomplete="off" aria-label="Search by name or number"><button class="btn pri" data-act="quick">Quick add</button></div>
     <div class="chips" role="group" aria-label="Show">${[['all', 'All'], ['missing', 'Missing'], ['have', 'Have'], ['upgrade', 'Upgrades']].map(([v, l]) => `<button class="chip" data-show="${v}" aria-pressed="${filt.show === v}">${l}</button>`).join('')}
+    <button class="chip" data-act="artf" aria-pressed="${filt.art}">★ Art cards</button>
+    ${(() => { const ms = mySets(); return ms.length || filt.set ? `<select id="setSel" aria-label="My cards from a set" style="min-height:40px;flex:none;max-width:100%"><option value="">My cards: any set</option>${ms.map(([n, c]) => `<option value="${esc(n)}"${filt.set === n ? ' selected' : ''}>${esc(n)} (${c})</option>`).join('')}</select>` : ''; })()}
     <select id="tierSel" aria-label="Difficulty" style="min-height:40px;flex:none"><option value="0">Any difficulty</option>${[1, 2, 3, 4, 5, 6].map(t => `<option value="${t}"${filt.tier === t ? ' selected' : ''}>${TIER[t].l} (${TIER[t].s})</option>`).join('')}</select>
     <select id="gen" aria-label="Generation" style="min-height:40px;flex:none"><option value="0">All gens</option>${GENS.map((g, i) => `<option value="${i + 1}"${filt.gen === i + 1 ? ' selected' : ''}>Gen ${i + 1}</option>`).join('')}</select>
     <select id="sortSel" aria-label="Sort" style="min-height:40px;flex:none"><option value="dex"${filt.sort === 'dex' ? ' selected' : ''}>Dex order</option><option value="hard"${filt.sort === 'hard' ? ' selected' : ''}>Hardest first</option></select></div></div>`;
-  h += `<p class="fine" style="margin:4px 2px 8px">${list.length} Pokémon${filt.tier || filt.show !== 'all' || filt.gen || filt.q ? ` · <button class="link" data-act="clearf" style="padding:0">Clear filters</button>` : ''}</p>`;
+  h += `<p class="fine" style="margin:4px 2px 8px">${list.length} Pokémon${filt.art ? ' with art cards' : ''}${filt.set ? ' with your card from ' + esc(filt.set) : ''}${filt.tier || filt.show !== 'all' || filt.gen || filt.q || filt.art || filt.set ? ` · <button class="link" data-act="clearf" style="padding:0">Clear filters</button>` : ''}</p>`;
   if (!list.length) h += `<p class="empty center">Nothing matches.</p>`;
   else {
     h += `<ul class="list" id="dexList">` + list.slice(0, filt.limit).map(slotRow).join('') + `</ul>`;
@@ -287,12 +308,12 @@ function renderBinder() {
     <select id="pageSel" aria-label="Page">${Array.from({ length: n }, (_, i) => { const a = ALL[i * P.per], b = ALL[Math.min(ALL.length, (i + 1) * P.per) - 1]; return `<option value="${i + 1}"${i + 1 === binderPage ? ' selected' : ''}>Page ${i + 1} · ${pad4(a.dex)}–${pad4(b.dex)}</option>`; }).join('')}</select>
     <button class="btn" data-act="pg" data-d="1" aria-label="Next page"${binderPage === n ? ' disabled' : ''}>›</button></div>`;
   h += `<p class="fine center" style="margin:0 0 8px">${done} of ${slice.length} on this page · ${P.per} pockets a page</p>`;
-  h += `<div class="page" id="page" style="grid-template-columns:repeat(3,1fr)">`;
+  h += `<div class="page${cols() === 4 ? ' c4' : ''}" id="page" style="grid-template-columns:repeat(${cols()},1fr)">`;
   for (let i = 0; i < P.per; i++) {
     const s = slice[i];
     if (!s) { h += `<div class="pocket empty"></div>`; continue; }
-    const tier = !has(s) && s.tier ? TIER[s.tier] : null, c = C[s.id] || {}, art = has(s) && c.ki;
-    h += `<button class="pocket${has(s) ? ' have' : ''}${art ? ' art' : ''}" style="--tc:${tcolor(s)}${tier ? ';--dc:' + tier.c : ''}" data-act="open" data-id="${s.id}" aria-label="${esc(s.name)}, ${has(s) ? 'owned' + (c.k ? ', ' + esc(c.ks || '') + ' ' + esc(c.kn || '') : '') : 'missing' + (tier ? ', ' + tier.l.toLowerCase() : '')}">${art ? `<img class="pimg" src="${esc(c.ki)}/low.webp" alt="" loading="lazy" decoding="async" crossorigin="anonymous">` : ''}<span class="pn">${pad4(s.dex)}</span><span class="pk">${esc(s.name)}</span>${tier ? `<span class="pd">${tier.s}</span>` : '<span class="pt">&nbsp;</span>'}</button>`;
+    const tier = !has(s) && s.tier ? TIER[s.tier] : null, c = C[s.id] || {}, art = has(s) && c.ki, hand = has(s) && c.k && !c.ki;
+    h += `<button class="pocket${has(s) ? ' have' : ''}${art ? ' art' : ''}" style="--tc:${tcolor(s)}${tier ? ';--dc:' + tier.c : ''}" data-act="open" data-id="${s.id}" aria-label="${esc(s.name)}, ${has(s) ? 'owned' + (c.k ? ', ' + esc(c.ks || '') + ' ' + esc(c.kn || '') : '') : 'missing' + (tier ? ', ' + tier.l.toLowerCase() : '')}">${art ? cardImg(c.ki, ' class="pimg"') : ''}<span class="pn">${pad4(s.dex)}</span><span class="pk">${esc(s.name)}</span>${art || hand ? langTag(c.kl) : ''}${hand ? `<span class="pt fine">${esc(c.ks || '')} ${esc(c.kn || '')}</span>` : tier ? `<span class="pd">${tier.s}</span>` : '<span class="pt">&nbsp;</span>'}</button>`;
   }
   h += `</div><p class="fine center" style="margin-top:8px">Missing pockets show how many sets that Pokémon is in. Cards you've picked show their picture. Swipe or use the arrows to turn pages.</p>`;
   view.innerHTML = h;
@@ -353,7 +374,7 @@ function needText() {
 
 /* ---------- Prices: cost to complete and card show mode ---------- */
 // M: the nightly price file (cheapest raw TCGplayer copies per Pokémon). undefined while loading, null if there isn't one yet.
-function loadMarket() { market().then(m => { M = m; if (tab === 'need' || tab === 'value') render(); else if (sheetMode === 'slot') paintMarketLine(); }); }
+function loadMarket() { market().then(m => { M = m; if (tab === 'need' || tab === 'value' || (tab === 'dex' && filt.art)) render(); else if (sheetMode === 'slot') paintMarketLine(); }); }
 function marketNote() {
   if (M === undefined) return `<p class="fine">Loading prices…</p>`;
   if (!M) return `<p class="fine">Couldn't load prices${navigator.onLine ? '' : ' (you\'re offline)'}. <button class="link" data-act="retrymkt" style="padding:0">Try again</button></p>`;
@@ -378,14 +399,15 @@ function costCard(miss) {
 function showList(miss) {
   const note = marketNote();
   if (note) return `<div class="card">${note}</div>`;
-  const list = miss.slice().sort((a, b) => (a.tier || 9) - (b.tier || 9) || a.rank - b.rank);
-  let h = `<div class="card"><p class="fine" style="margin:0 0 8px">For a card show or a shop. Each row is the cheapest raw copy (TCGplayer market price, near mint), so you know a fair price at a glance. * means no recent sales, so it's the lowest listing instead. Works offline once it has loaded.</p>
+  const list = miss.filter(s => !showArt || hasArt(s)).sort((a, b) => (a.tier || 9) - (b.tier || 9) || a.rank - b.rank);
+  let h = `<div class="card"><div class="chips" style="margin-bottom:8px"><button class="chip sm" data-act="showart" aria-pressed="${showArt}">★ Only Pokémon with art cards${showArt ? ` (${list.length})` : ''}</button></div><p class="fine" style="margin:0 0 8px">For a card show or a shop. Each row is the cheapest raw copy (TCGplayer market price, near mint), so you know a fair price at a glance. * means no recent sales, so it's the lowest listing instead. Works offline once it has loaded.</p>
     <input type="search" id="showQ" placeholder="Find a Pokémon: name or number" autocomplete="off" aria-label="Find a Pokémon" style="width:100%"></div><ul class="list" id="showList">`;
   list.forEach(s => {
     const m = marketFor(M, s.dex), o = m && m.opts[0];
     const more = m ? m.opts.slice(1).map(x => `${money(x.p)} ${esc(x.set)} ${esc(x.num)}`).join(' · ') : '';
+    const art = artFor(M, s.dex), a0 = art && art.opts[0];
     h += `<li class="srow" data-id="${s.id}" data-k="${esc(s.key)} ${s.dex}"><button class="main" data-act="open"><span class="nm"><span class="num">${pad4(s.dex)}</span> ${esc(s.name)} ${s.tier ? tierBadge(s) : ''}</span>
-      <span class="sub">${o ? `<b>${esc(o.name)}</b> · ${esc(o.set)} ${esc(o.num)}` : 'No recent sales'}</span>${more ? `<span class="sub fine">Also ${more}${m.count > 3 ? ` · ${esc(m.count)} printings in all` : ''}</span>` : ''}</button>
+      <span class="sub">${o ? `<b>${esc(o.name)}</b> · ${esc(o.set)} ${esc(o.num)}` : 'No recent sales'}</span>${more ? `<span class="sub fine">Also ${more}${m.count > 3 ? ` · ${esc(m.count)} printings in all` : ''}</span>` : ''}${a0 ? `<span class="sub"><span class="artb">★ ${art.count} art card${art.count === 1 ? '' : 's'}</span>, from ${money(a0.p)}: ${esc(a0.label)} · ${esc(a0.set)} ${esc(a0.num)}</span>` : ''}</button>
       <span class="spr">${o ? money(o.p) + (o.listing ? '<span class="fine" title="Lowest listing: no recent sales">*</span>' : '') : '—'}</span></li>`;
   });
   return h + `</ul><p class="empty center" id="showNone" hidden>No match.</p>`;
@@ -398,12 +420,12 @@ function valueStats() {
   const owned = ALL.filter(has), picked = owned.filter(s => C[s.id].k);
   const priced = picked.filter(s => C[s.id].kx != null);
   const total = priced.reduce((t, s) => t + C[s.id].kx, 0);
-  const stale = picked.filter(s => !C[s.id].kt || Date.now() - C[s.id].kt > STALE);
+  const stale = picked.filter(s => !String(C[s.id].k).startsWith('hand-') && (!C[s.id].kt || Date.now() - C[s.id].kt > STALE));
   return { owned, picked, priced, total, stale };
 }
 function thumbRow(s, right, sub) {
   const c = C[s.id] || {};
-  return `<li class="vrow" data-id="${s.id}"><button class="main" data-act="open">${c.ki ? `<img src="${esc(c.ki)}/low.webp" alt="" loading="lazy" crossorigin="anonymous">` : `<span class="noimg" style="--tc:${tcolor(s)}">${pad4(s.dex)}</span>`}<span class="tx"><span class="nm">${esc(s.name)}</span><span class="sub">${sub}</span></span></button><span class="spr">${right}</span></li>`;
+  return `<li class="vrow" data-id="${s.id}"><button class="main" data-act="open">${c.ki ? cardImg(c.ki) : `<span class="noimg" style="--tc:${tcolor(s)}">${pad4(s.dex)}</span>`}<span class="tx"><span class="nm">${esc(s.name)}</span><span class="sub">${sub}</span></span></button><span class="spr">${right}</span></li>`;
 }
 function renderValue() {
   const v = valueStats();
@@ -422,7 +444,7 @@ function renderValue() {
       const s = ALL.find(x => x.dex === w.d);
       const ch = w.p != null && w.p0 ? Math.round(100 * (w.p - w.p0) / w.p0) : null;
       const chg = ch == null ? '' : ch > 0 ? `<span class="up">▲ ${ch}%</span>` : ch < 0 ? `<span class="down">▼ ${Math.abs(ch)}%</span>` : '<span class="fine">no change</span>';
-      return `<li class="vrow" data-id="${s ? s.id : ''}"><button class="main" data-act="${s ? 'open' : ''}">${w.i ? `<img src="${esc(w.i)}/low.webp" alt="" loading="lazy" crossorigin="anonymous">` : '<span class="noimg"></span>'}<span class="tx"><span class="nm">${esc(w.nm)}</span><span class="sub">${esc(w.s)} ${esc(w.n)}${w.v ? ' · ' + esc(vLabel(w.v)) : ''}</span><span class="sub">${w.p0 != null ? 'Was ' + money(w.p0) + ' on ' + esc(fmtD(w.t0)) : 'Watching since ' + esc(fmtD(w.t0))} ${chg}${Array.isArray(w.h) && change(w.h, 7) != null ? ' · 7 days ' + arrowPct(change(w.h, 7)) : ''}</span></span></button><span class="spr">${money(w.p)}<button class="x" data-act="unwatch" data-cid="${esc(id)}" aria-label="Stop watching ${esc(w.nm)}">×</button></span></li>`;
+      return `<li class="vrow" data-id="${s ? s.id : ''}"><button class="main" data-act="${s ? 'open' : ''}">${w.i ? cardImg(w.i) : '<span class="noimg"></span>'}<span class="tx"><span class="nm">${esc(w.nm)}</span><span class="sub">${esc(w.s)} ${esc(w.n)}${w.v ? ' · ' + esc(vLabel(w.v)) : ''}</span><span class="sub">${w.p0 != null ? 'Was ' + money(w.p0) + ' on ' + esc(fmtD(w.t0)) : 'Watching since ' + esc(fmtD(w.t0))} ${chg}${Array.isArray(w.h) && change(w.h, 7) != null ? ' · 7 days ' + arrowPct(change(w.h, 7)) : ''}</span></span></button><span class="spr">${money(w.p)}<button class="x" data-act="unwatch" data-cid="${esc(id)}" aria-label="Stop watching ${esc(w.nm)}">×</button></span></li>`;
     }).join('') + `</ul>`;
   }
   // Upgrade targets
@@ -525,7 +547,7 @@ window.addEventListener('afterprint', () => { $('printArea').innerHTML = ''; });
 let opener = null, openerId = '';
 function openSheet(mode, id, from) {
   opener = from || null; openerId = id || '';
-  picAll = false; picSort = 'new'; picQ = '';
+  picAll = false; picSort = 'new'; picQ = ''; picLang = null;
   sheetMode = mode; sheetSlot = id || null;
   $('sheet').hidden = false; setInert(); renderSheet();
   if (mode !== 'quick') $('sheetClose').focus();   // Quick add puts the cursor in its number box itself
@@ -546,6 +568,7 @@ function dismissSheet() {
 function renderSheet() {
   if (sheetMode === 'slot') renderSlot();
   else if (sheetMode === 'quick') renderQuick();
+  else if (sheetMode === 'check') renderCheck();
   else renderAccount();
 }
 function searchLinks(s) {
@@ -559,7 +582,7 @@ function renderSlot() {
   const c = C[s.id] || {}, p = POS[s.id], idx = s.order;
   let h = `<p class="fine" style="margin:0">${pad4(s.dex)} · Gen ${s.gen}</p><h2>${esc(s.name)}</h2>
     <div class="typeline">${s.types.map(t => { const c = TYPE_COLOR[t] || '#7E8A9A'; return `<span class="tp" style="--tc:${c};--tt:${inkOn(c)}">${t}</span>`; }).join('')}</div>
-    <p style="margin:6px 0 8px">Binder <b>page ${p.page}</b>, <b>pocket ${p.pocket}</b> (row ${Math.ceil(p.pocket / 3)}, ${['left', 'middle', 'right'][(p.pocket - 1) % 3]}) <button class="link" data-act="goto" style="padding:0 0 0 6px">Show in binder</button></p>`;
+    <p style="margin:6px 0 8px">Binder <b>page ${p.page}</b>, <b>pocket ${p.pocket}</b> (row ${Math.ceil(p.pocket / cols())}, ${colName(p.pocket)}) <button class="link" data-act="goto" style="padding:0 0 0 6px">Show in binder</button></p>`;
   if (s.tier) {
     const r = !has(s) ? hardRank()[s.id] : null;
     h += `<div class="diffbox" style="--dc:${TIER[s.tier].c}"><b>${TIER[s.tier].l}</b> · only in ${TIER[s.tier].s}${r ? `<br><span class="fine">#${r} hardest of the ${ALL.filter(x => !has(x) && x.tier).length} you still need</span>` : ''}</div>`;
@@ -575,11 +598,17 @@ function renderSlot() {
     h += Object.keys(byEra).map(Number).sort((a, b) => b - a).map(e => `<p class="setlist"><span class="fine">${esc(DATA.eras[e])}</span><br>${byEra[e].slice().reverse().map(esc).join(' · ')}</p>`).join('');
     if (!s.allEras) h += `<p class="fine">Sword & Shield era onward (from your checklist notes). Older sets aren't listed for Pokémon you already have.</p>`;
   } else h += `<p class="fine">No set data.</p>`;
+  if (!picLang) { const k = String((C[s.id] || {}).k || ''); picLang = k.startsWith('jp-') ? 'ja' : k.startsWith('hand-') ? 'hand' : 'en'; }
   h += `<h3 style="margin-top:16px">Cards</h3><p class="mkt" id="mktLine"></p>
-    <input type="search" id="cardQ" class="cardq" placeholder="Find your card: 002/132, MEG 134, Mega Evolution" value="${esc(picQ)}" enterkeyhint="search" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" aria-label="Find your card by number or set">
+    <div class="chips" role="group" aria-label="Card language" style="margin-bottom:8px">${[['en', 'English'], ['ja', 'Japanese'], ['hand', 'Korean, Chinese…']].map(([v, l]) => `<button class="chip sm" data-plang="${v}" aria-pressed="${picLang === v}">${l}</button>`).join('')}</div>
+    <input type="search" id="cardQ"${picLang === 'hand' ? ' hidden' : ''} class="cardq" placeholder="Find your card: 002/132, MEG 134, Mega Evolution" value="${esc(picQ)}" enterkeyhint="search" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" aria-label="Find your card by number or set">
     <div id="cardPics" data-dex="${s.dex}"><p class="fine">Loading card pictures…</p></div>`;
-  const art = DATA.art[s.dex];
-  if (art) h += `<h3 style="margin-top:16px">Full art and illustration cards</h3><ul class="artlist">${art.map(a => `<li>${esc(a)}</li>`).join('')}</ul>`;
+  const art = DATA.art[s.dex], live = M && artFor(M, s.dex);
+  if (live || art) {
+    h += `<h3 style="margin-top:16px">Art cards</h3>`;
+    if (live) h += `<p class="fine" style="margin:0 0 6px">${live.count} English art card${live.count === 1 ? '' : 's'} on TCGplayer (illustration rares, full arts, secrets, gallery cards). Cheapest:</p><ul class="artlist">${live.opts.map(o => `<li><b>${money(o.p)}</b> · ${esc(o.name)} · ${esc(o.label)} · ${esc(o.set)} ${esc(o.num)}</li>`).join('')}</ul>`;
+    else h += `<ul class="artlist">${art.map(a => `<li>${esc(a)}</li>`).join('')}</ul>`;
+  }
   h += `<h3 style="margin-top:16px">Shop for one</h3>${searchLinks(s)}`;
   h += `<div class="row sp" style="margin-top:18px"><button class="btn" data-act="step" data-d="-1"${idx <= 0 ? ' disabled' : ''}>‹ Previous</button><button class="btn" data-act="step" data-d="1"${idx >= ALL.length - 1 ? ' disabled' : ''}>Next ›</button></div>`;
   $('sheetBody').innerHTML = h;
@@ -590,7 +619,7 @@ function renderSlot() {
 
 /* ---------- Card pictures and live prices ---------- */
 const SET_POS = Object.fromEntries(DATA.sets.map(([n], i) => [norm(n), i]));
-let picCache = {}, picAll = false, picSort = 'new', picQ = '';
+let picCache = {}, picCacheJ = {}, picAll = false, picSort = 'new', picQ = '', picLang = null;   // picLang: en, ja or hand
 const abbrTried = {};
 const PRICE = {};   // TCGdex card id -> price record (null: couldn't be loaded; tried again next time the Pokémon is opened)
 function priceText(id) {
@@ -602,7 +631,7 @@ function priceText(id) {
 }
 function picHTML(s, c) {
   const mine = (C[s.id] || {}).k === c.id;
-  return `<button class="pic" data-act="zoom" data-cid="${esc(c.id)}" aria-label="${esc(c.name)}, ${esc(c.setName)} ${esc(c.num)}${mine ? ', your card' : ''}"><span class="pw">${c.img ? `<img src="${esc(thumb(c))}" alt="" loading="lazy" decoding="async" crossorigin="anonymous">` : '<span class="noimg">No picture</span>'}${mine ? '<span class="tag mine">Mine</span>' : ''}${W[c.id] ? '<span class="tag star" aria-label="Watching">★</span>' : ''}</span><span class="cap"><b>${esc(c.setName)}</b> · ${esc(c.num)}</span><span class="pr" data-cid="${esc(c.id)}">${priceText(c.id)}</span></button>`;
+  return `<button class="pic" data-act="zoom" data-cid="${esc(c.id)}" aria-label="${esc(c.name)}, ${esc(c.setName)} ${esc(c.num)}${mine ? ', your card' : ''}"><span class="pw">${c.img ? cardImg(c.img) : '<span class="noimg">No picture</span>'}${c.art ? `<span class="tag art">${esc(c.art)}</span>` : ''}${mine ? '<span class="tag mine">Mine</span>' : ''}${W[c.id] ? '<span class="tag star" aria-label="Watching">★</span>' : ''}</span><span class="cap"><b>${esc(c.setName)}</b> · ${esc(c.num)}</span><span class="pr" data-cid="${esc(c.id)}">${priceText(c.id)}</span></button>`;
 }
 function paintPrice(id) { view.ownerDocument.querySelectorAll(`.pr[data-cid="${CSS.escape(id)}"]`).forEach(el => { el.innerHTML = priceText(id); }); }
 // wanted(): false once you've moved on to another Pokémon, so its leftover lookups are skipped.
@@ -618,14 +647,20 @@ async function priceAll(list, wanted, onStep) {
 async function loadPics(s) {
   const box = () => { const el = $('cardPics'); return el && +el.dataset.dex === s.dex ? el : null; };
   const wanted = () => sheetSlot === s.id;
-  let list = picCache[s.dex];
+  if (picLang === 'hand') { const el = box(); if (el) el.innerHTML = handForm(s); return; }
+  const jp = picLang === 'ja', cache = jp ? picCacheJ : picCache;
+  let list = cache[s.dex];
   if (!list) {
-    try { list = await cardsFor(s.dex, s.name, n => (n && SET_POS[norm(n)] !== undefined) ? SET_POS[norm(n)] : -1, n => MATCH(n).includes(s.dex)); picCache[s.dex] = list; }
+    try {
+      list = jp ? await jpCardsFor(s.dex) : await cardsFor(s.dex, s.name, n => (n && SET_POS[norm(n)] !== undefined) ? SET_POS[norm(n)] : -1, n => MATCH(n).includes(s.dex));
+      if (list === null) { const el = box(); if (el) el.innerHTML = `<p class="fine">Japanese cards aren't set up yet. In GitHub, run <b>Update prices</b> once (Actions tab); it builds them along with the prices.</p>`; return; }
+      cache[s.dex] = list;
+    }
     catch (e) { const el = box(); if (el) el.innerHTML = `<p class="fine">Couldn't load card pictures${navigator.onLine ? '' : ' (you\'re offline)'}. <button class="link" data-act="retrypics" style="padding:0">Try again</button></p>`; return; }
   }
   list.forEach(c => { if (PRICE[c.id] === undefined) { const old = cachedDetail(c.id); if (old) PRICE[c.id] = old; } });
   let el = box(); if (!el) return;
-  if (!list.length) { el.innerHTML = `<p class="fine">No card pictures found for ${esc(s.name)}.</p>`; return; }
+  if (!list.length) { el.innerHTML = `<p class="fine">No ${jp ? 'Japanese ' : ''}cards found for ${esc(s.name)}.${jp ? '' : ` <button class="link" data-act="refreshpics" style="padding:0">Check again</button>`}</p>`; return; }
   const sortChips = `<div class="chips" role="group" aria-label="Sort cards" style="margin-bottom:8px">${[['new', 'Newest'], ['low', 'Cheapest'], ['high', 'Priciest']].map(([v, l]) => `<button class="chip sm" data-psort="${v}" aria-pressed="${picSort === v}">${l}</button>`).join('')}</div>`;
   let order = list;
   if (picSort !== 'new') {
@@ -641,16 +676,66 @@ async function loadPics(s) {
   const find = cardFinder(picQ, s.name.split(/[\s.:\-()]+/).filter(Boolean));
   if (find) order = order.filter(find);
   const shown = picAll || find ? order : order.slice(0, 12);
-  const note = !find ? `${list.length} card${list.length === 1 ? '' : 's'}${picSort === 'new' ? ', newest first' : picSort === 'low' ? ', cheapest first' : ', priciest first'}. Raw TCGplayer market price under each (+ means other versions too). Tap one for prices and links.`
+  const note = !find ? `${list.length} ${jp ? 'Japanese ' : ''}card${list.length === 1 ? '' : 's'}${picSort === 'new' ? ', newest first' : picSort === 'low' ? ', cheapest first' : ', priciest first'}. Raw TCGplayer price under each${jp ? ' (Japanese prices update nightly)' : ' (+ means other versions too)'}. Tap one for prices and links.`
     : order.length ? `<b>${order.length} match${order.length === 1 ? '' : 'es'}</b> for “${esc(picQ.trim())}”. ${order.length === 1 ? 'Press Search to open it.' : ''} <button class="link" data-act="clearq" style="padding:0">Show all ${list.length}</button>`
     : `No card matches “${esc(picQ.trim())}”. Try just the number (like 002), the set code printed on the card (like MEG) or part of the set name. <button class="link" data-act="clearq" style="padding:0">Show all ${list.length}</button>`;
   el.innerHTML = sortChips + `<p class="fine" style="margin:0 0 8px">${note}</p><div class="pics">` +
-    shown.map(c => picHTML(s, c)).join('') + `</div>` + (order.length > shown.length ? `<button class="btn more-btn" data-act="allpics">Show all ${order.length}</button>` : '');
+    shown.map(c => picHTML(s, c)).join('') + `</div>` + (order.length > shown.length ? `<button class="btn more-btn" data-act="allpics">Show all ${order.length}</button>` : '') +
+    (jp ? '' : `<p class="fine" style="margin-top:8px">Missing a newer card? <button class="link" data-act="refreshpics" style="padding:0">Check for new cards</button></p>`);
   priceAll(shown, wanted);
+}
+/* ---------- Price check: for live auctions and shows. Type a name and number, see the card and its price. ---------- */
+let chkQ = '', chkT = null, chkSeq = 0;
+function renderCheck() {
+  $('sheetBody').innerHTML = `<h2>Price check</h2><p class="fine" style="margin:2px 0 10px">Type the Pokémon and the number on the card, like <b>Charizard 199/165</b> or <b>Ivysaur 167 jp</b> for a Japanese card. Shows the card, its raw price and whether you need it.</p>
+    <input type="search" id="chkQ" value="${esc(chkQ)}" placeholder="Name and number" enterkeyhint="search" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" aria-label="Card name and number" style="width:100%">
+    <div id="chkOut" style="margin-top:10px"></div>`;
+  runCheck();
+}
+async function runCheck() {
+  const out = $('chkOut'); if (!out) return;
+  const my = ++chkSeq, raw = chkQ.trim();
+  const jp = /(^|\s)(jp|jpn|japanese)(\s|$)/i.test(raw), q = raw.replace(/(^|\s)(jp|jpn|japanese)(?=\s|$)/ig, ' ').trim();
+  if (!q) { out.innerHTML = ''; return; }
+  // The Pokémon: whatever name is in the text, ignoring numbers.
+  const words = q.replace(/[#\d/]+/g, ' ').trim();
+  const dexes = words ? MATCH(words) : [];
+  let s = dexes.length ? ALL.find(x => x.dex === dexes[0]) : null;
+  if (!s && words.length >= 3) { const k = norm(words); s = ALL.find(x => x.key.startsWith(k)) || ALL.find(x => x.key.includes(k)); }
+  if (!s) { out.innerHTML = `<p class="fine">${words ? 'No Pokémon called “' + esc(words) + '”.' : 'Add the Pokémon\'s name.'}</p>`; return; }
+  sheetSlot = s.id;   // so "This is my card" in the close-up applies to this Pokémon
+  const c = C[s.id] || {}, m = M && marketFor(M, s.dex);
+  const status = has(s) ? (c.u ? `<span class="flag">You have one; upgrade wanted</span>${c.k ? ' · yours: ' + esc(c.ks || '') + ' ' + esc(c.kn || '') : ''}` : `You have ${esc(s.name)}${c.k ? ' (' + esc(c.ks || '') + ' ' + esc(c.kn || '') + ')' : ''}`)
+    : `<b style="color:var(--brand)">You need ${esc(s.name)}</b>${s.tier ? ' · ' + tierBadge(s) : ''}`;
+  out.innerHTML = `<p class="chk-status"><span class="num">${pad4(s.dex)}</span> ${status}${m && m.opts.length ? `<br><span class="fine">Cheapest raw copy of any ${esc(s.name)}: ${money(m.opts[0].p)} (${esc(m.opts[0].set)})</span>` : ''}</p><p class="fine">Looking up cards…</p>`;
+  let list;
+  try { list = jp ? await jpCardsFor(s.dex) : (picCache[s.dex] || await cardsFor(s.dex, s.name, n => (n && SET_POS[norm(n)] !== undefined) ? SET_POS[norm(n)] : -1, n => MATCH(n).includes(s.dex))); }
+  catch (e) { list = null; }
+  if (my !== chkSeq || !$('chkOut')) return;
+  const head = out.querySelector('.chk-status').outerHTML;
+  if (!list) { out.innerHTML = head + `<p class="fine">${jp ? 'Japanese cards aren\'t available yet.' : 'Couldn\'t look up cards' + (navigator.onLine ? '.' : ' (you\'re offline).')}</p>`; return; }
+  if (!jp) picCache[s.dex] = list; else picCacheJ[s.dex] = list;
+  const find = cardFinder(q, s.name.split(/[\s.:\-()]+/).filter(Boolean));
+  const hits = find ? list.filter(find) : list;
+  const shown = hits.slice(0, find ? 24 : 12);
+  out.innerHTML = head + (hits.length ? `<p class="fine" style="margin:0 0 8px">${find ? `${hits.length} match${hits.length === 1 ? '' : 'es'}` : `${list.length} ${jp ? 'Japanese ' : ''}cards; add the number to narrow it down`}. Tap one for prices${find && hits.length === 1 ? ', or press Search' : ''}.</p><div class="pics">${shown.map(x => picHTML(s, x)).join('')}</div>`
+    : `<p class="fine">No ${esc(s.name)} card matches that number${jp ? ' in Japanese' : ''}. Try just the number, like 199.</p>`);
+  priceAll(shown, () => my === chkSeq);
+}
+
+// Cards that aren't in either list (Korean, Chinese…): typed in by hand, no picture, an optional value of your own.
+function handForm(s) {
+  const c = C[s.id] || {}, cur = String(c.k || '').startsWith('hand-') ? c : {};
+  return `<div class="handform"><p class="fine" style="margin:0 0 8px">For Korean, Chinese and other cards that aren't in the English or Japanese lists. There's no picture or market price for these: type what's printed on the card, and what you think it's worth if you like.</p>
+    <label>Language<select id="hLang">${['ko', 'zh-tw', 'zh-cn', 'ja', 'other'].map(l => `<option value="${l}"${(cur.kl || 'ko') === l ? ' selected' : ''}>${LANGS[l]}</option>`).join('')}</select></label>
+    <label>Set<input type="text" id="hSet" maxlength="80" placeholder="e.g. Pokémon Card 151" value="${esc(cur.ks || '')}" autocomplete="off"></label>
+    <label>Card number<input type="text" id="hNum" maxlength="20" placeholder="e.g. 002/165" value="${esc(cur.kn || '')}" autocomplete="off"></label>
+    <label>What it's worth (optional, US $)<input type="text" id="hVal" inputmode="decimal" maxlength="9" placeholder="e.g. 4.50" value="${cur.kx != null ? cur.kx : ''}"></label>
+    <button class="btn pri" data-act="handsave" style="margin-top:6px">Save as my ${esc(s.name)}</button><div class="msg" id="hMsg"></div></div>`;
 }
 function mineBlock(s) {
   const c = C[s.id] || {};
-  if (c.k) return `<div class="mycard">${c.ki ? `<img src="${esc(c.ki)}/low.webp" alt="" crossorigin="anonymous">` : ''}<div><span class="fine">Your card</span><br><b>${esc(c.ks || '')} ${esc(c.kn || '')}</b>${c.kv ? ' · ' + esc(vLabel(c.kv)) : ''}<br>${c.kx ? `<b>${money(c.kx)}</b> <span class="fine">raw · checked ${esc(ago(c.kt))}</span>` : '<span class="fine">No price yet</span>'}</div></div>`;
+  if (c.k) return `<div class="mycard">${c.ki ? cardImg(c.ki) : `<span class="noimg big">${langTag(c.kl) || pad4(s.dex)}</span>`}<div><span class="fine">Your card${c.kl && c.kl !== 'en' ? ' · ' + esc(LANGS[c.kl] || c.kl) : ''}</span><br><b>${esc(c.ks || '')} ${esc(c.kn || '')}</b>${c.kv ? ' · ' + esc(vLabel(c.kv)) : ''}<br>${c.kx ? `<b>${money(c.kx)}</b> <span class="fine">${String(c.k).startsWith('hand-') ? 'your value' : 'raw · checked ' + esc(ago(c.kt))}</span>` : '<span class="fine">No price yet</span>'}${String(c.k).startsWith('hand-') ? ` · <button class="link" data-act="unhand" style="padding:0">Remove</button>` : ''}</div></div>`;
   if (has(s)) return `<p class="fine hint">Which one do you have? Type its number under <b>Cards</b> below (like 002/132), tap it, then <b>This is my card</b>. Its picture goes in your binder and its value is tracked.</p>`;
   return '';
 }
@@ -709,7 +794,7 @@ function paintLB() {
     pr += trendLine(c.id);
   }
   const lb = $('lightbox');
-  lb.innerHTML = `<button class="lbx" data-act="lbclose" aria-label="Close">×</button><div class="lbin"><img src="${esc(large(c))}" alt="${esc(c.name)}, ${esc(c.setName)} ${esc(c.num)}" crossorigin="anonymous"><p class="lbt"><b>${esc(c.name)}</b><br>${esc((d && d.setName) || c.setName)} · #${esc(c.num)}${d && d.official ? '/' + esc(d.official) : ''}${d && d.rarity ? ' · ' + esc(d.rarity) : ''}</p>
+  lb.innerHTML = `<button class="lbx" data-act="lbclose" aria-label="Close">×</button><div class="lbin"><img src="${esc(large(c))}" alt="${esc(c.name)}, ${esc(c.setName)} ${esc(c.num)}"${isTcgdexImg(c.img) ? ' crossorigin="anonymous"' : ''}><p class="lbt"><b>${esc(c.name)}</b><br>${esc((d && d.setName) || c.setName)} · #${esc(c.num)}${d && d.official ? '/' + esc(d.official) : ''}${d && d.rarity ? ' · ' + esc(d.rarity) : ''}</p>
     <div class="lbbox">${pr}
     <div class="row" style="margin-top:10px">${sid ? `<button class="btn ${mine ? '' : 'pri'}" data-act="lbmine" aria-pressed="${mine}">${mine ? '✓ Your card · Unpick' : 'This is my card'}</button>` : ''}<button class="btn" data-act="lbwatch" aria-pressed="${watching}">${watching ? '★ Watching' : '☆ Watch price'}</button></div>
     <div class="msg ok" id="lbMsg"></div>
@@ -719,10 +804,10 @@ function lbMsg(t) { const m = $('lbMsg'); if (m) m.textContent = t; }
 function setMine() {
   const { c, d, sid } = LB; if (!sid) return;
   const e = { ...(C[sid] || {}) }, v = LB.v || defaultVariant(d), s = BY_ID[sid];
-  if (e.k === c.id) { ['k', 'ki', 'ks', 'kn', 'kv', 'kx', 'kt'].forEach(k => delete e[k]); lbMsg('Unpicked. ' + s.name + ' is still marked as owned.'); }
+  if (e.k === c.id) { ['k', 'ki', 'ks', 'kn', 'kv', 'kx', 'kt', 'kl'].forEach(k => delete e[k]); lbMsg('Unpicked. ' + s.name + ' is still marked as owned.'); }
   else {
     const was = !!e.o;
-    Object.assign(e, { o: 1, k: c.id, ki: c.img || '', ks: (d && d.setName) || c.setName, kn: c.num, kv: v || '', kx: rawPrice(d, v), kt: d ? d.at : 0 });   // kt 0: never checked, so Update prices will pick it up
+    Object.assign(e, { o: 1, k: c.id, ki: c.img || '', ks: (d && d.setName) || c.setName, kn: c.num, kv: v || '', kl: c.lang || 'en', kx: rawPrice(d, v), kt: d ? d.at : 0 });   // kt 0: never checked, so Update prices will pick it up
     if (e.kx == null) delete e.kx;
     lbMsg(was ? 'Saved as your ' + s.name + '.' : 'Saved, and ' + s.name + ' is now marked as owned.');
   }
@@ -763,7 +848,7 @@ function renderAccount() {
   let h = `<h2>${me.role === 'local' ? 'This device' : esc(me.name || 'Your account')}</h2>`;
   h += me.role === 'local' ? `<p class="fine">Local mode: no sign-in, data stays in this browser. Add your Firebase settings to config.js to turn on accounts.</p>` : `<p class="fine">${esc(me.email)} · same account as your Workout Tracker</p>`;
   h += `<h3 style="margin-top:18px">Binder</h3><p class="fine" style="margin:2px 0 8px">Base Dex, one card per Pokémon, #1 to #1025. Pockets per page sets every page and pocket number.</p>
-    <div class="chips"><button class="chip" data-set="per" data-v="12" aria-pressed="${P.per === 12}">12 (3 × 4)</button><button class="chip" data-set="per" data-v="9" aria-pressed="${P.per === 9}">9 (3 × 3)</button></div>
+    <div class="chips"><button class="chip" data-set="per" data-v="16" aria-pressed="${P.per === 16}">16 (4 × 4)</button><button class="chip" data-set="per" data-v="12" aria-pressed="${P.per === 12}">12 (3 × 4)</button><button class="chip" data-set="per" data-v="9" aria-pressed="${P.per === 9}">9 (3 × 3)</button></div>
     <p style="margin:10px 0 0"><b>${ALL.length}</b> slots · <b>${pages()}</b> pages</p>`;
   h += `<h3 style="margin-top:18px">Your data</h3><p class="fine">Import adds what's in the file to what you have here (it never removes anything) and uses the file's pockets-per-page setting. Export a backup or a spreadsheet (CSV) any time.</p>
     <div class="row"><label class="btn" for="importFile">Import</label><input type="file" id="importFile" accept="application/json,.json" hidden><button class="btn" data-act="export">Export backup</button><button class="btn" data-act="csv">Export spreadsheet</button></div><div class="msg ok" id="dataMsg"></div>`;
@@ -809,11 +894,11 @@ function doImport(text) {
     if (src.o && !e.o) { e.o = 1; added++; }
     if (src.u) e.u = 1;
     if (src.n && !e.n) { e.n = String(src.n).slice(0, 200); notes++; }
-    if (src.k && !e.k && typeof src.k === 'string') { picks++; for (const k of ['k', 'ki', 'ks', 'kn', 'kv']) if (typeof src[k] === 'string') e[k] = src[k].slice(0, 300); if (typeof src.kx === 'number') e.kx = src.kx; if (typeof src.kt === 'number') e.kt = src.kt; }
+    if (src.k && !e.k && typeof src.k === 'string') { picks++; for (const k of ['k', 'ki', 'ks', 'kn', 'kv']) if (typeof src[k] === 'string') e[k] = src[k].slice(0, 300); if (src.kl) e.kl = src.kl; if (typeof src.kx === 'number') e.kx = src.kx; if (typeof src.kt === 'number') e.kt = src.kt; }
     if (Object.keys(e).length) C[id] = e;
   }
   if (o.watch && typeof o.watch === 'object') for (const id in o.watch) { if (!W[id] && id.length <= 80 && Object.keys(W).length < 200 && o.watch[id] && typeof o.watch[id] === 'object') { W[id] = cleanWatch(o.watch[id]); watched++; } }
-  if (o.settings && o.settings.per) { P.per = o.settings.per === 9 ? 9 : 12; buildLayout(); }
+  if (o.settings && o.settings.per) { P.per = okPer(o.settings.per); buildLayout(); }
   save();
   return `Added ${added} card${added === 1 ? '' : 's'}${notes ? ', ' + notes + ' note' + (notes === 1 ? '' : 's') : ''}${picks ? ', ' + picks + ' picked card' + (picks === 1 ? '' : 's') : ''}${watched ? ', ' + watched + ' watched' : ''}.`;
 }
@@ -852,6 +937,7 @@ view.addEventListener('input', e => {
 view.addEventListener('change', e => {
   const t = e.target;
   if (t.id === 'gen') { filt.gen = +t.value; filt.limit = 150; renderDex(); }
+  if (t.id === 'setSel') { filt.set = t.value; filt.limit = 150; renderDex(); }
   if (t.id === 'tierSel') { filt.tier = +t.value; filt.limit = 150; renderDex(); }
   if (t.id === 'sortSel') { filt.sort = t.value; filt.limit = 150; renderDex(); }
   if (t.id === 'pageSel') { binderPage = +t.value; renderBinder(); }
@@ -872,7 +958,9 @@ view.addEventListener('click', async e => {
   else if (act === 'open') { openSheet('slot', id, a); if (a.closest('[data-pick]') || (has(BY_ID[id]) && !(C[id] || {}).k && tab === 'value')) { const q = $('cardQ'); if (q) q.focus(); } }
   else if (act === 'quick') { qaNum = ''; openSheet('quick', '', a); }
   else if (act === 'morelist') { filt.limit += 300; renderDex(); }
-  else if (act === 'clearf') { filt = { q: '', show: 'all', tier: 0, gen: 0, sort: 'dex', limit: 150 }; renderDex(); }
+  else if (act === 'showart') { showArt = !showArt; renderNeed(); }
+  else if (act === 'artf') { filt.art = !filt.art; filt.limit = 150; renderDex(); }
+  else if (act === 'clearf') { filt = { q: '', show: 'all', tier: 0, gen: 0, sort: 'dex', limit: 150, art: false, set: '' }; renderDex(); }
   else if (act === 'pg') { binderPage += +a.dataset.d; renderBinder(); }
   else if (act === 'refreshval') refreshValues();
   else if (act === 'retrymkt') { M = undefined; render(); loadMarket(); }
@@ -896,6 +984,7 @@ view.addEventListener('touchend', e => {
 
 /* ---------- Events: sheet ---------- */
 $('acctBtn').addEventListener('click', () => openSheet('account'));
+$('checkBtn').addEventListener('click', () => { if (ready) { openSheet('check'); const q = $('chkQ'); if (q) q.focus(); } });
 $('sheetClose').addEventListener('click', dismissSheet);
 $('sheet').addEventListener('click', e => { if (e.target === $('sheet')) dismissSheet(); });
 document.addEventListener('keydown', e => {
@@ -905,7 +994,7 @@ document.addEventListener('keydown', e => {
 });
 function closeLB() {
   const changed = LB && LB.changed; $('lightbox').hidden = true; $('lightbox').innerHTML = ''; LB = null; setInert();
-  if (changed) { if (sheetMode === 'slot') { const pn = $('sheet').querySelector('.panel'), top = pn.scrollTop; renderSlot(); pn.scrollTop = top; } else render(); }
+  if (changed) { if (sheetMode === 'slot') { const pn = $('sheet').querySelector('.panel'), top = pn.scrollTop; renderSlot(); pn.scrollTop = top; } else if (sheetMode === 'check') { runCheck(); viewStale = true; } else render(); }
 }
 $('lightbox').addEventListener('click', e => {
   if (e.target === $('lightbox') || e.target.closest('[data-act=lbclose]')) { closeLB(); return; }
@@ -922,6 +1011,7 @@ $('sheetBody').addEventListener('input', e => {
     noteEdit = { id: sheetSlot, v: t.value.slice(0, 200) };
     clearTimeout(noteT); noteT = setTimeout(commitNote, 400);
   }
+  if (t.id === 'chkQ') { chkQ = t.value.slice(0, 80); clearTimeout(chkT); chkT = setTimeout(runCheck, 300); }
   if (t.id === 'cardQ') {
     picQ = t.value.slice(0, 60);
     const s = BY_ID[sheetSlot];
@@ -938,20 +1028,42 @@ $('sheetBody').addEventListener('click', async e => {
   const st = e.target.closest('[data-set]');
   if (st) {
     const k = st.dataset.set, v = st.dataset.v;
-    if (k === 'per') P.per = +v;
+    if (k === 'per') P.per = okPer(+v);
     buildLayout(); save(); renderAccount(); return;
   }
   const ps = e.target.closest('[data-psort]'); if (ps) { picSort = ps.dataset.psort; picAll = false; loadPics(BY_ID[sheetSlot]); return; }
+  const pl = e.target.closest('[data-plang]');
+  if (pl) {
+    picLang = pl.dataset.plang; picAll = false; picQ = '';
+    document.querySelectorAll('[data-plang]').forEach(b => b.setAttribute('aria-pressed', b === pl));
+    const q = $('cardQ'); if (q) { q.value = ''; q.hidden = picLang === 'hand'; }
+    $('cardPics').innerHTML = '<p class="fine">Loading…</p>'; loadPics(BY_ID[sheetSlot]); return;
+  }
   const a = e.target.closest('[data-act]'); if (!a) return;
   const act = a.dataset.act;
-  if (act === 'zoom') { const list = picCache[BY_ID[sheetSlot].dex], c = list && list.find(x => x.id === a.dataset.cid); if (c) zoom(c); return; }
+  if (act === 'zoom') { const d = BY_ID[sheetSlot].dex, c = [...(picCache[d] || []), ...(picCacheJ[d] || [])].find(x => x.id === a.dataset.cid); if (c) zoom(c); return; }
   if (act === 'allpics') { picAll = true; loadPics(BY_ID[sheetSlot]); return; }
+  if (act === 'refreshpics') { const s = BY_ID[sheetSlot]; forgetCards(s.dex); delete picCache[s.dex]; $('cardPics').innerHTML = '<p class="fine">Checking for new cards…</p>'; loadPics(s); return; }
+  if (act === 'handsave') {
+    const s = BY_ID[sheetSlot], set = $('hSet').value.trim(), num = $('hNum').value.trim(), raw = $('hVal').value.replace(/[$,\s]/g, '');
+    const val = raw === '' ? null : Number(raw);
+    if (!set && !num) { $('hMsg').className = 'msg'; $('hMsg').textContent = 'Type the set or the card number (or both).'; return; }
+    if (val !== null && !(isFinite(val) && val >= 0 && val < 1e6)) { $('hMsg').className = 'msg'; $('hMsg').textContent = 'The value should be a number, like 4.50.'; return; }
+    const e = { ...(C[s.id] || {}) }; ['ki', 'kv', 'kx'].forEach(k => delete e[k]);
+    Object.assign(e, { o: 1, k: String(e.k || '').startsWith('hand-') ? e.k : 'hand-' + Date.now().toString(36), kl: $('hLang').value, ks: set, kn: num, kt: Date.now() });
+    if (val !== null) e.kx = Math.round(val * 100) / 100;
+    C[s.id] = e; save();
+    const pn = $('sheet').querySelector('.panel'), top = pn.scrollTop; renderSlot(); pn.scrollTop = top;
+    const m = $('hMsg'); if (m) { m.className = 'msg ok'; m.textContent = 'Saved as your ' + s.name + '.'; }
+    return;
+  }
+  if (act === 'unhand') { const s = BY_ID[sheetSlot], e = { ...(C[s.id] || {}) }; ['k', 'ki', 'ks', 'kn', 'kv', 'kx', 'kt', 'kl'].forEach(k => delete e[k]); C[s.id] = e; save(); renderSlot(); return; }
   if (act === 'clearq') { picQ = ''; const q = $('cardQ'); if (q) q.value = ''; loadPics(BY_ID[sheetSlot]); return; }
   if (act === 'retrypics') { delete picCache[BY_ID[sheetSlot].dex]; loadPics(BY_ID[sheetSlot]); return; }
   if (act === 'sw-own') { const s = BY_ID[sheetSlot]; setHave(s.id, !has(s)); renderSlot(); }
   else if (act === 'sw-up') { const c = { ...(C[sheetSlot] || {}) }; if (c.u) delete c.u; else c.u = 1; if (Object.keys(c).length) C[sheetSlot] = c; else delete C[sheetSlot]; save(); renderSlot(); }
   else if (act === 'goto') gotoSlot(sheetSlot);
-  else if (act === 'step') { const n = ALL[BY_ID[sheetSlot].order + (+a.dataset.d)]; if (n) { sheetSlot = n.id; picAll = false; picSort = 'new'; picQ = ''; $('sheet').querySelector('.panel').scrollTop = 0; renderSlot(); } }
+  else if (act === 'step') { const n = ALL[BY_ID[sheetSlot].order + (+a.dataset.d)]; if (n) { sheetSlot = n.id; picAll = false; picSort = 'new'; picQ = ''; picLang = null; $('sheet').querySelector('.panel').scrollTop = 0; renderSlot(); } }
   else if (act === 'qa') {
     const s = BY_ID[a.dataset.id], was = has(s);
     setHave(s.id, !was);
@@ -981,6 +1093,11 @@ $('sheetBody').addEventListener('click', async e => {
   else if (act === 'signout') { saveNow(); closeSheet(); await settle(2500); forgetSnap(); if (be) be.signOutUser(); }   // save first: after sign-out the server refuses it
 });
 $('sheetBody').addEventListener('keydown', e => {
+  if (e.target.id === 'chkQ' && e.key === 'Enter') {
+    e.preventDefault(); clearTimeout(chkT);
+    runCheck().then(() => { const first = $('chkOut') && $('chkOut').querySelector('.pic'); if (first) { e.target.blur(); first.click(); } });
+    return;
+  }
   if (e.target.id !== 'cardQ' || e.key !== 'Enter') return;
   e.preventDefault();
   clearTimeout(sheetT);

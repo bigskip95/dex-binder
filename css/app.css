@@ -32,6 +32,9 @@ h3 { font-size: 18px; }
 .top { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 12px; }
 .status { font-size: 12.5px; color: var(--mute); margin-top: 3px; min-height: 18px; }
 .status.warn { color: var(--warn); }
+.topbtns { display: flex; gap: 8px; flex: none; }
+.avatar.check { background: var(--brand); color: #fff; border-color: var(--brand); }
+.chk-status { font-size: 14.5px; margin: 6px 0 10px; }
 .avatar { width: 44px; height: 44px; border-radius: 50%; border: 2px solid var(--line); background: var(--card); font-family: var(--display); font-weight: 700; font-size: 20px; flex: none; }
 
 .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 14px; margin-bottom: 12px; }
@@ -95,6 +98,10 @@ details.more summary { cursor: pointer; font-size: 13.5px; color: var(--link); m
 .pocket { aspect-ratio: 63 / 88; border-radius: 6px; border: 2px dashed var(--line); background: var(--soft); padding: 4px; display: flex; flex-direction: column; justify-content: space-between; text-align: left; min-width: 0; overflow: hidden; position: relative; }
 .pocket .pn { font-size: 10.5px; color: var(--mute); font-variant-numeric: tabular-nums; }
 .pocket .pk { font-size: 12px; font-weight: 600; line-height: 1.15; overflow-wrap: anywhere; hyphens: auto; }
+.page.c4 { gap: 4px; padding: 6px; }
+.page.c4 .pocket { padding: 3px; }
+.page.c4 .pocket .pk { font-size: 10px; }
+.page.c4 .pocket .pn { font-size: 9px; }
 .pocket .pt { font-size: 10px; font-weight: 700; color: var(--mute); }
 .pocket.have { border: 2px solid var(--tc); background: color-mix(in srgb, var(--tc) 22%, var(--card)); }
 .pocket.have::after { content: "✓"; position: absolute; top: 3px; right: 5px; font-size: 12px; font-weight: 700; color: var(--ok); }
@@ -184,6 +191,14 @@ details.more summary { cursor: pointer; font-size: 13.5px; color: var(--link); m
 .mkt { font-size: 14px; margin: 4px 0 8px; }
 .mkt:empty { display: none; }
 .cardq { width: 100%; margin: 0 0 10px; }
+.handform label { display: block; font-size: 13.5px; color: var(--mute); margin: 0 0 8px; }
+.handform input, .handform select { display: block; width: 100%; margin-top: 3px; }
+.lang { display: inline-block; font-size: 9.5px; font-weight: 800; letter-spacing: .04em; background: var(--brand); color: #fff; border-radius: 3px; padding: 0 3px; line-height: 1.4; }
+.pocket .lang { position: absolute; right: 3px; bottom: 3px; }
+.pocket.have:not(.art) .lang { position: static; align-self: flex-start; }
+.noimg.big { width: 64px; aspect-ratio: 63 / 88; display: flex; align-items: center; justify-content: center; border-radius: 4px; border: 1px dashed var(--line); flex: none; }
+.pic .tag.art { left: auto; right: 4px; top: auto; bottom: 4px; background: rgba(0,0,0,.7); color: #FFD34D; font-size: 9.5px; max-width: 90%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.artb { font-size: 11px; font-weight: 700; color: var(--brand); }
 .hint { background: var(--soft); border-radius: 6px; padding: 8px 10px; }
 .mycard { display: flex; gap: 12px; align-items: center; background: var(--soft); border-radius: 8px; padding: 8px; margin: 6px 0; font-size: 14.5px; }
 .mycard img { width: 64px; aspect-ratio: 63 / 88; object-fit: cover; border-radius: 4px; flex: none; }

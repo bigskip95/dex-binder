@@ -1,8 +1,8 @@
 // Offline support. Bump VERSION when you change files so phones pick up the new copy.
-const VERSION = 'v10';
+const VERSION = 'v11';
 const CACHE = 'dex-binder-' + VERSION;   // site files, one cache per version
 const IMG = 'dex-binder-img';            // card pictures, kept across versions
-const DATA = 'dex-binder-data';          // the latest prices.json, kept across versions so an update doesn't leave you without prices offline
+const DATA = 'dex-binder-data';          // the latest prices.json and Japanese card files, kept across versions so an update doesn't leave you without them offline
 const PRICES = new URL('./data/prices.json', self.location).href;
 const ASSETS = [
   './', './index.html', './css/app.css', './manifest.webmanifest',
@@ -45,12 +45,12 @@ self.addEventListener('fetch', e => {
   if (url.hostname === 'assets.tcgdex.net' && url.pathname.endsWith('/low.webp') && req.mode === 'cors') { e.respondWith(cardImage(req)); return; }
   if (url.origin !== self.location.origin) return;
   e.respondWith((async () => {
-    const prices = url.href.split('?')[0] === PRICES;
-    const cache = await caches.open(prices ? DATA : CACHE);
+    const data = /\/data\/.+\.json$/.test(url.pathname), key = url.origin + url.pathname;
+    const cache = await caches.open(data ? DATA : CACHE);
     try {
       const res = await Promise.race([fetch(req), new Promise((_, rej) => setTimeout(() => rej(new Error('slow')), url.pathname.endsWith('.json') ? 10000 : 3000))]);
       if (res.status >= 500) return await cache.match(req, { ignoreSearch: true }) || res;   // GitHub Pages is having trouble
-      if (res.ok) e.waitUntil(cache.put(prices ? PRICES : req, res.clone()).catch(() => { /* storage full */ }));   // one copy of prices, not one a day
+      if (res.ok) e.waitUntil(cache.put(data ? key : req, res.clone()).catch(() => { /* storage full */ }));   // one copy of each data file, not one a day
       return res;
     } catch (err) {
       const hit = await cache.match(req, { ignoreSearch: true }) || (req.mode === 'navigate' ? await cache.match('./index.html') : null);
