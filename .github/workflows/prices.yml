@@ -1,4 +1,5 @@
-# Rebuilds data/prices.json every night from TCGplayer prices (via tcgcsv.com) and commits it, then asks
+# Rebuilds data/prices.json and the Japanese card files (data/jp) every night from TCGplayer prices (via
+# tcgcsv.com) and commits them, then asks
 # GitHub Pages to republish the site. Run it by hand any time: Actions tab > Update prices > Run workflow.
 name: Update prices
 
@@ -18,7 +19,7 @@ concurrency:
 jobs:
   prices:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -31,7 +32,7 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add data/prices.json
+          git add data/prices.json data/jp
           if git diff --cached --quiet; then echo "No price changes."; echo "changed=false" >> "$GITHUB_OUTPUT"; exit 0; fi
           git commit -m "Update prices $(date -u +%Y-%m-%d)"
           git push
